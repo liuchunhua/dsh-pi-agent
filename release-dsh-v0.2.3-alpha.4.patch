@@ -1,0 +1,251 @@
+diff --git a/packages/client/ui-subagent/src/client/SubagentCatalog.tsx b/packages/client/ui-subagent/src/client/SubagentCatalog.tsx
+index 2de01f1508..12275f3900 100644
+--- a/packages/client/ui-subagent/src/client/SubagentCatalog.tsx
++++ b/packages/client/ui-subagent/src/client/SubagentCatalog.tsx
+@@ -301,12 +301,16 @@ function CatalogRows({
+           .join(' · ')
+         const dotState = entry.activity === 'running' ? 'ongoing' : completed ? 'done' : 'idle'
+ 
++        // An external run is openable once its provider mirrors a real child
++        // Session (the Session row exists); a bare external execution has none.
++        const openable = !external || summaries[entry.id] !== undefined
+         const open = (): void => {
+-          if (external) return
++          if (!openable) return
+           openChild({
+             parentSessionId,
+             childSessionId: entry.id,
+-            mode: entry.mode,
++            // A mirrored external run is not addressable as a continuation; read it as an unknown mode.
++            mode: entry.mode === 'external' ? 'unknown' : entry.mode,
+           })
+           closeCatalog()
+         }
+@@ -333,8 +337,8 @@ function CatalogRows({
+         const row = (
+           <div
+             role="treeitem"
+-            tabIndex={external ? -1 : 0}
+-            aria-disabled={external || undefined}
++            tabIndex={openable ? 0 : -1}
++            aria-disabled={openable ? undefined : true}
+             aria-level={level}
+             aria-current={isCurrent || undefined}
+             aria-label={[primaryLabel, secondary, metrics].filter(value => value !== '').join(' ')}
+@@ -482,11 +486,13 @@ export function subagentActivities(
+   sessionId: SessionId,
+ ): SessionActivity[] {
+   const entries = projections[sessionId]?.values.subagentCatalog ?? []
+-  return entries.filter(entry => entry.mode !== 'external').map((entry): SessionActivity => {
+-    if (isRunning(summaries, statuses, entry.id)) return { id: entry.id, status: 'running' }
+-    if (lastTurnCompleted(summaries[entry.id])) return { id: entry.id, status: 'done' }
+-    return { id: entry.id, status: 'inactive' }
+-  })
++  return entries
++    .filter(entry => entry.mode !== 'external' || summaries[entry.id] !== undefined)
++    .map((entry): SessionActivity => {
++      if (isRunning(summaries, statuses, entry.id)) return { id: entry.id, status: 'running' }
++      if (lastTurnCompleted(summaries[entry.id])) return { id: entry.id, status: 'done' }
++      return { id: entry.id, status: 'inactive' }
++    })
+ }
+ 
+ /**
+diff --git a/packages/client/ui-subagent/src/client/index.ts b/packages/client/ui-subagent/src/client/index.ts
+index 609005ec63..0f45af42b7 100644
+--- a/packages/client/ui-subagent/src/client/index.ts
++++ b/packages/client/ui-subagent/src/client/index.ts
+@@ -73,7 +73,8 @@ export function apply(ctx: ClientContext): void {
+       id: 'subagents',
+       title: () => t('section.title'),
+       // The section may not be mounted while the source is observed, so the
+-      // snapshot reads the catalog facts the section would; external tasks are left out.
++      // snapshot reads the catalog facts the section would; a bare external
++      // execution has no child Session to read, so only mirrored ones count.
+       observe: (sessionId) => {
+         let cachedList: ReturnType<typeof ctx.sessions.list.getSnapshot> | undefined
+         let cachedStatus: ReturnType<typeof ctx.uiSession.sessionStatus.getSnapshot> | undefined
+diff --git a/packages/client/ui-subagent/src/client/sidebar-chat/SidebarChat.module.css b/packages/client/ui-subagent/src/client/sidebar-chat/SidebarChat.module.css
+index 267787e4e5..a192b23d57 100644
+--- a/packages/client/ui-subagent/src/client/sidebar-chat/SidebarChat.module.css
++++ b/packages/client/ui-subagent/src/client/sidebar-chat/SidebarChat.module.css
+@@ -1,7 +1,65 @@
+ .root {
+   display: flex;
++  flex-direction: column;
+   width: 100%;
+   height: 100%;
+   min-width: 0;
+   min-height: 0;
+ }
++
++/* Parent/child breadcrumb above an embedded subagent chat. */
++.lineage {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++  flex: none;
++  min-width: 0;
++  padding: 6px 10px;
++  border-bottom: 1px solid var(--dsw-alias-border-l2, rgb(0 0 0 / 8%));
++  font-size: 12px;
++  line-height: 18px;
++}
++
++.lineageLink {
++  display: inline-flex;
++  align-items: center;
++  gap: 2px;
++  min-width: 0;
++  padding: 0;
++  border: 0;
++  background: transparent;
++  color: var(--dsw-alias-label-secondary, inherit);
++  font: inherit;
++  cursor: pointer;
++}
++
++.lineageLink:hover {
++  color: var(--dsw-alias-label-primary, inherit);
++  text-decoration: underline;
++}
++
++.lineageLinkText {
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.lineageSep {
++  flex: none;
++  color: var(--dsw-alias-label-tertiary, inherit);
++}
++
++.lineageCurrent {
++  min-width: 0;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++  color: var(--dsw-alias-label-primary, inherit);
++}
++
++.body {
++  display: flex;
++  flex: 1;
++  min-height: 0;
++  min-width: 0;
++}
+diff --git a/packages/client/ui-subagent/src/client/sidebar-chat/index.tsx b/packages/client/ui-subagent/src/client/sidebar-chat/index.tsx
+index d181230ae8..525f69a44f 100644
+--- a/packages/client/ui-subagent/src/client/sidebar-chat/index.tsx
++++ b/packages/client/ui-subagent/src/client/sidebar-chat/index.tsx
+@@ -1,5 +1,6 @@
+ /** Right-Sidebar presentation of an existing subagent or dragged root Session Conversation. */
+ import type { Context } from '@deepseek-ai/cordis'
++import { IconChevronLeftOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
+ import type {
+   ISessions, SessionReference, SessionTarget,
+ } from '@deepseek-ai/dsh-api-session-controller/client'
+@@ -226,6 +227,8 @@ export function trackSessionDrags(doc: Document, mounted: () => SessionId | unde
+ export interface SidebarChatInjected {
+   /** Open the Workspace's blank Session as the main Session. */
+   readonly openWorkspace: WorkspaceSelectedHandler
++  /** Reveal an ancestor Session in the main Workspace, for the lineage strip. */
++  readonly openSession: (sessionId: SessionId) => void
+ }
+ 
+ /** Fixed Chat selection used by an embedded Conversation occurrence. */
+@@ -233,14 +236,55 @@ export function FixedChatConversationView(props: ConversationViewsProps) {
+   return <>{props.renderSlot('conversation.session', { view: 'chat' })}</>
+ }
+ 
++/** Props for the child-chat lineage strip. */
++export interface ChatLineageProps {
++  /** Direct parent Session of the embedded child chat. */
++  readonly parentSessionId: SessionId
++  /** Embedded child Session. */
++  readonly childSessionId: SessionId
++  /** Session list selector hook, used for both titles. */
++  readonly useSessions: SidebarChatTabProps['useSessions']
++  /** Reveal the parent Session in the main Workspace. */
++  readonly openSession: (sessionId: SessionId) => void
++}
++
++/**
++ * Breadcrumb above an embedded subagent chat: the parent Session title (a
++ * link back into its Workspace view, where the subagent tree lives) and the
++ * current child label. The tree itself is the parent's subagents panel; this
++ * strip is its entry point from a child chat tab.
++ * @param props - parent/child ids and the navigation hooks.
++ * @returns the lineage strip.
++ */
++export function ChatLineage({ parentSessionId, childSessionId, useSessions, openSession }: ChatLineageProps) {
++  const parent = useSessions(state => state.byId[parentSessionId])
++  const child = useSessions(state => state.byId[childSessionId])
++  const parentTitle = parent?.displayTitle ?? parentSessionId
++  return (
++    <div className={css.lineage} data-sidebar-lineage="">
++      <button
++        type="button"
++        className={css.lineageLink}
++        onClick={() => { openSession(parentSessionId) }}
++      >
++        <IconChevronLeftOutlineRegular aria-hidden="true" />
++        <span className={css.lineageLinkText}>{parentTitle}</span>
++      </button>
++      <span className={css.lineageSep} aria-hidden="true">/</span>
++      <span className={css.lineageCurrent}>{child?.displayTitle ?? childSessionId}</span>
++    </div>
++  )
++}
++
+ /** Props supplied to the child-Session Conversation host. */
+ export type ConversationSlotPanelProps = PropsRuntime<'sidebar.chat.conversation'> & PropsRenderFactories
+ 
+ /** Render the shared Conversation content for one explicitly provided child Session. */
+ export function ConversationSlotPanel({
+-  sessionId, useSession, useConversation, useSessions, renderFactorySlot, openWorkspace,
++  sessionId, useSession, useConversation, useSessions, renderFactorySlot, openWorkspace, openSession,
+ }: ConversationSlotPanelProps) {
+   const session = useSession(value => value)
++  const address = session.subagent?.address
+   const conversation = useConversation(value => value)
+   const active = conversation.activeTargets.size > 0
+     || (!session.blank && !session.awaitingFirstTurn)
+@@ -250,9 +294,25 @@ export function ConversationSlotPanel({
+   const settling = (shellPhase === 'blank' && session.openState === 'loading' && summaryBlank !== true)
+   const hero = shellPhase === 'blank' && (session.openState === 'open' || summaryBlank === true)
+   const phase = settling ? 'settling' : hero ? 'hero' : 'active'
+-  return renderFactorySlot('conversation.content', { variant: 'embedded', phase, hero, onWorkspaceSelected: openWorkspace }, {
+-    slots: { views: FixedChatConversationView },
+-  })
++  return (
++    <div className={css.root}>
++      {address === undefined
++        ? null
++        : (
++          <ChatLineage
++            parentSessionId={address.parentSessionId}
++            childSessionId={address.childSessionId}
++            useSessions={useSessions}
++            openSession={openSession}
++          />
++        )}
++      <div className={css.body}>
++        {renderFactorySlot('conversation.content', { variant: 'embedded', phase, hero, onWorkspaceSelected: openWorkspace }, {
++          slots: { views: FixedChatConversationView },
++        })}
++      </div>
++    </div>
++  )
+ }
+ 
+ /** Props supplied to the parent-Session Sidebar tab body. */
+@@ -302,6 +362,7 @@ export function registerSidebarChat(ctx: Context, t: TranslateNS<typeof NS>): vo
+   } satisfies SidebarRightTabDefinition), 'ui-subagent: Sidebar chat type')
+   const chatInjected: SidebarChatInjected = {
+     openWorkspace: (workspaceId, adopt) => ctx.uiWorkspace.openWorkspace(workspaceId, adopt),
++    openSession: (sessionId) => { ctx.uiWorkspace.openSession(sessionId) },
+   }
+   ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
+     name: 'sidebar.right.pane.tab',
