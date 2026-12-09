@@ -1,0 +1,62 @@
+#!/bin/bash
+# pi-docker — run `pi` inside the localhost/pi:1.7.0 container.
+#
+# Drop-in replacement for the native `pi` binary: dsh-pi-agent's `piPath`
+# config points here, so every `pi -p <task>` (subagent) and
+# `pi --mode rpc` (session) spawn is containerized.
+#
+# Mirrors /mnt/STORE/pi-agent/docker-compose.yml:
+#   - image localhost/pi:1.7.0 (vanilla pi, no extra plugins), network_mode host, shm 1g, mem 6g
+#   - host cwd bind-mounted to /workspace (the container's working_dir)
+#   - ~/.pi/agent/{sessions,skills,auth,models,trust} persisted
+#     (settings.json is deliberately NOT mounted: the host settings enable
+#     plugins whose npm install would run on every container start)
+#   - browser profile/artifacts persisted
+#   - API keys + proxy env from /mnt/STORE/pi-agent/.env and caller env
+#
+# No TTY is allocated: `-p` output stays clean text and `--mode rpc`
+# JSONL streams over plain stdio pipes.
+
+set -euo pipefail
+
+PI_COMPOSE_DIR="${PI_COMPOSE_DIR:-/mnt/STORE/pi-agent}"
+IMAGE="${PI_IMAGE:-localhost/pi:1.7.0}"
+
+# API keys / credentials (compose maps these into the container)
+if [ -f "$PI_COMPOSE_DIR/.env" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$PI_COMPOSE_DIR/.env"
+  set +a
+fi
+
+# Host working directory (where the plugin spawned us) → /workspace
+WS_DIR="${PWD}"
+
+# Env the compose file maps into the container (podman run needs explicit -e;
+# it does not inherit the host environment on its own).
+ENV_ARGS=()
+for VAR in BAILIAN_API_KEY TIANYI_API_KEY QWEN_CODING_PLAN_API_KEY \
+          ANTHROPIC_API_KEY OPENAI_API_KEY \
+          HTTP_PROXY HTTPS_PROXY NO_PROXY CDP_ENDPOINT; do
+  if [ -n "${!VAR:-}" ]; then
+    ENV_ARGS+=(-e "$VAR=${!VAR}")
+  fi
+done
+
+exec /usr/local/bin/podman run --rm -i \
+  --network host \
+  --shm-size 1g \
+  --memory 6g \
+  -v "$WS_DIR:/workspace" \
+  -v "$HOME/.pi/agent/sessions:/root/.pi/agent/sessions" \
+  -v "$HOME/.pi/agent/skills:/root/.pi/agent/skills" \
+  -v "$HOME/.pi/agent/auth.json:/root/.pi/agent/auth.json" \
+  -v "$HOME/.pi/agent/models.json:/root/.pi/agent/models.json" \
+  -v "$HOME/.pi/agent/trust.json:/root/.pi/agent/trust.json" \
+  -v "$HOME/.pi/browser-profile:/root/.pi/browser-profile" \
+  -v "$HOME/.pi/browser-artifacts:/root/.pi/browser-artifacts" \
+  -w /workspace \
+  "${ENV_ARGS[@]}" \
+  "$IMAGE" \
+  "$@"

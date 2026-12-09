@@ -1,11 +1,18 @@
 /**
  * dsh-pi-subagent — a DSH subagent provider whose child is the Pi coding agent.
  *
- * Each accepted run spawns `pi -p <task>` (print mode) in the delegating
- * session's workspace and returns the final assistant text as the run's
- * output. The child runs to completion and exits — a one-shot, out-of-process
- * engine, exactly like DSH's own `subagent-claude-code` and `subagent-codex`
- * bridges, but for the Pi coding agent.
+ * Each accepted run spawns a headless `pi --mode rpc` child, prompts it with
+ * the task, and returns the last assistant message as the run's output. The
+ * child runs to completion and exits — a one-shot, out-of-process engine,
+ * exactly like DSH's own `subagent-claude-code` and `subagent-codex` bridges,
+ * but for the Pi coding agent.
+ *
+ * RPC (instead of `pi -p`) lets the provider:
+ * - route the child to an explicit model via `set_model` when the delegating
+ *   call (or this provider's config) names one — `capabilities.agentOptions`;
+ * - abort gracefully: `abort` stops the run without killing the process, and
+ *   the partial assistant text is returned with `stopReason: 'aborted'`;
+ * - escalate shutdown SIGTERM → SIGKILL, so a wedged child cannot leak.
  *
  * The child is a bare `pi` process: it loads its own system prompt, its four
  * tools, and the workspace's context files (`AGENTS.md`/`CLAUDE.md`). Nothing
@@ -25,12 +32,10 @@
  *   config:
  *     provider: pi          # pi as the delegation engine
  *     toolName: subagent
- *     backgroundMode: one-shot
  *     maxDepth: 'provider-managed'
  * ```
  */
 
-import { spawn } from 'node:child_process'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { type ContentBlock } from '@deepseek-ai/dsh-llm'
@@ -42,10 +47,13 @@ import type {
   SubagentResult,
   SubagentRun,
 } from '@deepseek-ai/dsh-subagent'
+import { PiRpcClient } from './rpc-client.ts'
+import { PiTranscriptMirror } from './mirror.ts'
+import { parseStructured, structuredInstruction } from './structured.ts'
 
 export const name = 'subagent-pi'
 
-export const inject = ['subagents']
+export const inject = ['subagents', 'sessions', 'sessionData']
 
 /** Config: how to spawn and drive the child pi process. */
 export interface Config {
@@ -61,6 +69,8 @@ export interface Config {
   args?: string[]
   /** Maximum wall-clock time for one run in ms (default 600000 = 10 minutes). */
   timeoutMs?: number
+  /** Mirror the run into a real DSH session so the transcript is inspectable (default true). */
+  mirrorSession?: boolean
 }
 
 export const Config = z.object({
@@ -70,9 +80,10 @@ export const Config = z.object({
   cwd: z.string(),
   args: z.array(z.string()),
   timeoutMs: z.number(),
+  mirrorSession: z.boolean(),
 }) as unknown as z<Config>
 
-/** Flatten the request prompt blocks into the single text task for `pi -p`. */
+/** Flatten the request prompt blocks into the single text task for `pi`. */
 function promptText(prompt: readonly ContentBlock[]): string {
   return prompt
     .map(block => (block.type === 'text' ? block.text : ''))
@@ -91,8 +102,48 @@ function resolveCwd(configured: string | undefined, request: ResolvedSubagentSta
   return parentCwd
 }
 
+/**
+ * Resolve the child model route. An explicit per-run selection wins, then the
+ * provider-level config route (the documented "requested model wins" order).
+ */
+function modelRoute(
+  options: { provider?: string; model?: string } | undefined,
+  configured: string | undefined,
+): { provider: string; model: string } | undefined {
+  if (options?.provider !== undefined && options.provider !== ''
+    && options.model !== undefined && options.model !== '') {
+    return { provider: options.provider, model: options.model }
+  }
+  if (configured !== undefined && configured !== '') {
+    const slash = configured.indexOf('/')
+    if (slash > 0 && slash < configured.length - 1) {
+      return { provider: configured.slice(0, slash), model: configured.slice(slash + 1) }
+    }
+  }
+  return undefined
+}
+
+/** Flatten one assistant message's content blocks into plain text. */
+function assistantText(content: unknown): string {
+  if (typeof content === 'string') return content.trim()
+  if (!Array.isArray(content)) return ''
+  return content
+    .map((part) => {
+      if (part === null || typeof part !== 'object') return ''
+      const record = part as { type?: unknown; text?: unknown }
+      return record.type === 'text' && typeof record.text === 'string' ? record.text : ''
+    })
+    .join('')
+    .trim()
+}
+
+function toOutput(text: string): ContentBlock[] {
+  return text.length > 0 ? [{ type: 'text', text }] : []
+}
+
 class PiSubagentProvider implements SubagentProvider {
-  readonly capabilities: SubagentCapabilities = { outputSchema: false, depthLimit: false, toolFilter: false, persona: false }
+  // agentOptions: route the child via `set_model` on the RPC child.
+  readonly capabilities: SubagentCapabilities = { outputSchema: true, depthLimit: false, agentOptions: true, agentPreset: false }
   // The child is a fresh pi process: no parent conversation crosses the boundary.
   readonly inheritsParentContext = false
 
@@ -111,13 +162,20 @@ class PiSubagentProvider implements SubagentProvider {
     }
 
     const cwd = resolveCwd(this.config.cwd, request)
-    const id = SessionId(`pi-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`)
-
-    const args = ['-p', ...this.config.args ?? []]
-    if (this.config.model !== undefined && this.config.model !== '') {
-      args.push('--model', this.config.model)
-    }
-    args.push(task)
+    // Mirror the run into a real DSH session so it can be opened like an
+    // in-process child's transcript. The run id is the mirror's session id, so
+    // the catalog entry deep-links to the transcript. Failure degrades to a
+    // plain external run instead of failing the delegation.
+    const mirror = this.config.mirrorSession === false
+      ? undefined
+      : PiTranscriptMirror.create(this.ctx, {
+        cwd,
+        parentSession: request.parent.session.id,
+        delegationDepth: (request.parent.session.header.delegationDepth ?? 0) + 1,
+        label: request.label ?? task.slice(0, 80),
+      })
+    const id = mirror?.id ?? SessionId(`pi-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`)
+    mirror?.start(task)
 
     // Provider-owned cancellation: dispose() and the request's abort signal
     // both funnel into one controller, so the run settles as 'aborted' either way.
@@ -126,23 +184,55 @@ class PiSubagentProvider implements SubagentProvider {
     if (request.signal.aborted) controller.abort()
     else request.signal.addEventListener('abort', onParentAbort, { once: true })
 
+    // Last assistant text seen so far — returned even when the run is aborted
+    // mid-flight, so callers keep whatever the child had already produced.
+    let partial = ''
+
+    // A structured-output request turns the final reply into one JSON value:
+    // the instruction rides along with the task and the reply is validated
+    // locally against the seam's enforced schema subset.
+    const schema = request.outputSchema
+    const prompt = schema === undefined ? task : `${task}\n\n${structuredInstruction(schema)}`
+
     const result = (async (): Promise<SubagentResult> => {
+      let outcome: 'completed' | 'aborted' | 'error' = 'error'
+      let diagnostic: string | undefined
       try {
-        const output = await this.runPi(args, cwd, controller.signal)
-        return { output: output.length > 0 ? [{ type: 'text', text: output }] : [], stopReason: 'completed' }
+        const output = await this.runRpc(prompt, cwd, controller.signal, request.agentOptions, (text) => { partial = text }, mirror)
+        if (controller.signal.aborted) {
+          outcome = 'aborted'
+          return { output: toOutput(output), stopReason: 'aborted' }
+        }
+        if (schema !== undefined) {
+          const parsed = parseStructured(output, schema)
+          if (!parsed.ok) {
+            outcome = 'error'
+            diagnostic = `structured output rejected: ${parsed.violations.slice(0, 8).join('; ')}`
+            this.ctx.logger.warn(`subagent-pi "${this.name}": ${diagnostic}`)
+            return { output: toOutput(output), stopReason: 'error', diagnostic }
+          }
+          outcome = 'completed'
+          return { output: toOutput(output), stopReason: 'completed', structured: parsed.value }
+        }
+        outcome = 'completed'
+        return { output: toOutput(output), stopReason: 'completed' }
       } catch (error: unknown) {
-        if (controller.signal.aborted) return { output: [], stopReason: 'aborted' }
+        if (controller.signal.aborted) {
+          outcome = 'aborted'
+          return { output: toOutput(partial), stopReason: 'aborted' }
+        }
         const message = error instanceof Error ? error.message : String(error)
+        diagnostic = message.slice(0, 4096)
         this.ctx.logger.warn(`subagent-pi "${this.name}": child run failed: ${message}`)
-        return { output: [], stopReason: 'error', diagnostic: message.slice(0, 4096) }
+        return { output: toOutput(partial), stopReason: 'error', diagnostic }
       } finally {
         request.signal.removeEventListener('abort', onParentAbort)
+        await mirror?.close(outcome, diagnostic)
       }
     })()
 
     return {
       id,
-      localAgent: undefined,
       result,
       dispose: async () => {
         controller.abort()
@@ -151,39 +241,93 @@ class PiSubagentProvider implements SubagentProvider {
     }
   }
 
-  /** Spawn `pi -p`, capture stdout, and enforce the wall-clock timeout. */
-  private runPi(args: string[], cwd: string, signal: AbortSignal): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const child = spawn(this.config.piPath, args, {
-        cwd,
-        env: process.env,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        signal,
-      })
-      let stdout = ''
-      let stderr = ''
-      const timer = setTimeout(() => {
-        child.kill('SIGTERM')
-        reject(new Error(`subagent-pi: timed out after ${this.config.timeoutMs}ms`))
-      }, this.config.timeoutMs)
-
-      child.stdout.setEncoding('utf8')
-      child.stdout.on('data', (chunk: string) => { stdout += chunk })
-      child.stderr.setEncoding('utf8')
-      child.stderr.on('data', (chunk: string) => { stderr += chunk })
-      child.on('error', error => { clearTimeout(timer); reject(error) })
-      child.on('close', (code, killSignal) => {
-        clearTimeout(timer)
-        if (signal.aborted) {
-          reject(new Error('aborted'))
-        } else if (code === 0) {
-          resolve(stdout.trim())
-        } else {
-          const detail = stderr.trim().split('\n').slice(-3).join(' | ').slice(0, 512)
-          reject(new Error(`pi exited with code ${String(code)}${killSignal === null ? '' : ` (signal ${killSignal})`}${detail === '' ? '' : `: ${detail}`}`))
-        }
-      })
+  /**
+   * Drive one RPC child: optional model routing, the prompt, and a bounded
+   * wait for the run to settle. Cancellation goes through Pi's `abort` command
+   * first; teardown always escalates SIGTERM → SIGKILL.
+   */
+  private async runRpc(
+    task: string,
+    cwd: string,
+    signal: AbortSignal,
+    agentOptions: { provider?: string; model?: string } | undefined,
+    onText: (text: string) => void,
+    mirror: PiTranscriptMirror | undefined,
+  ): Promise<string> {
+    const client = new PiRpcClient({
+      piPath: this.config.piPath,
+      cwd,
+      ...this.config.args === undefined ? {} : { extraArgs: this.config.args },
     })
+    let latest = ''
+    // The `prompt` command response only confirms acceptance; the run settles
+    // on the agent_end/agent_settled events (abort also ends with agent_end).
+    let settleRun: () => void = () => undefined
+    const settled = new Promise<void>((resolve) => { settleRun = resolve })
+    let exitedEarly = false
+    const off = client.onEvent((event) => {
+      mirror?.onPiEvent(event)
+      if (event.type === 'agent_settled' || event.type === 'agent_end') {
+        settleRun()
+        return
+      }
+      if (event.type !== 'message_end') return
+      const message = event.message as { role?: string; content?: unknown } | undefined
+      if (message?.role !== 'assistant') return
+      const text = assistantText(message.content)
+      if (text !== '') {
+        latest = text
+        onText(text)
+      }
+    })
+    const offExit = client.onExit(() => {
+      exitedEarly = true
+      settleRun()
+    })
+
+    let timedOut = false
+    let hardStop: NodeJS.Timeout | undefined
+    const timer = setTimeout(() => {
+      timedOut = true
+      // Ask the agent to stop cleanly; kill only if it does not settle.
+      void client.abort()
+      hardStop = setTimeout(() => { if (client.running) void client.shutdown(1000) }, 5000)
+    }, this.config.timeoutMs)
+
+    const onAbort = (): void => { void client.abort() }
+    if (signal.aborted) onAbort()
+    else signal.addEventListener('abort', onAbort, { once: true })
+
+    try {
+      const route = modelRoute(agentOptions, this.config.model)
+      if (route !== undefined) {
+        const response = await client.send({ type: 'set_model', provider: route.provider, modelId: route.model })
+        if (!response.success) {
+          this.ctx.logger.warn(`subagent-pi "${this.name}": set_model ${route.provider}/${route.model} failed: ${response.error ?? 'unknown error'}`)
+        }
+      }
+
+      try {
+        const response = await client.send({ type: 'prompt', message: task })
+        if (!response.success) throw new Error(`pi prompt failed: ${response.error ?? 'unknown error'}`)
+        await settled
+      } catch (error: unknown) {
+        if (timedOut) throw new Error(`subagent-pi: timed out after ${this.config.timeoutMs}ms`)
+        throw error
+      }
+      if (timedOut) throw new Error(`subagent-pi: timed out after ${this.config.timeoutMs}ms`)
+      if (signal.aborted) return latest
+      if (exitedEarly) throw new Error('subagent-pi: pi process exited before the run settled')
+      if (latest === '') throw new Error('subagent-pi: run finished without an assistant message')
+      return latest
+    } finally {
+      clearTimeout(timer)
+      if (hardStop !== undefined) clearTimeout(hardStop)
+      signal.removeEventListener('abort', onAbort)
+      off()
+      offExit()
+      await client.shutdown()
+    }
   }
 }
 

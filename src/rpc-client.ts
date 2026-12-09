@@ -51,6 +51,8 @@ export interface PiRpcClientOptions {
   sessionFile?: string
   /** Abort signal that kills the child process. */
   signal?: AbortSignal
+  /** Extra `pi` CLI arguments appended after the mode/session flags. */
+  extraArgs?: readonly string[]
   /** Log sink for protocol diagnostics. */
   logger?: (line: string) => void
 }
@@ -71,9 +73,11 @@ export class PiRpcClient {
     const piPath = options.piPath ?? 'pi'
     // A session file carries the pre-handoff history; without one the child
     // runs ephemeral (current default behavior).
-    const args = options.sessionFile !== undefined
-      ? ['--mode', 'rpc', '--session', options.sessionFile]
-      : ['--mode', 'rpc', '--no-session']
+    const args = [
+      '--mode', 'rpc',
+      ...options.sessionFile !== undefined ? ['--session', options.sessionFile] : ['--no-session'],
+      ...options.extraArgs ?? [],
+    ]
     this.proc = spawn(piPath, args, {
       cwd: this.cwd,
       env: process.env,
@@ -200,6 +204,37 @@ export class PiRpcClient {
       this.proc.kill('SIGTERM')
     } catch {
       // already gone
+    }
+  }
+
+  /**
+   * Stop the child gracefully: SIGTERM first, SIGKILL if it does not exit
+   * within the grace window. Safe to call after the process already exited.
+   */
+  async shutdown(graceMs = 3000): Promise<void> {
+    if (this.closed) return
+    const exited = new Promise<void>((resolve) => {
+      if (this.closed) resolve()
+      else this.events.once('exit', () => resolve())
+    })
+    try {
+      this.proc.kill('SIGTERM')
+    } catch {
+      // already gone
+    }
+    let timer: NodeJS.Timeout | undefined
+    const deadline = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, graceMs)
+      timer.unref?.()
+    })
+    await Promise.race([exited, deadline])
+    if (timer !== undefined) clearTimeout(timer)
+    if (!this.closed) {
+      try {
+        this.proc.kill('SIGKILL')
+      } catch {
+        // already gone
+      }
     }
   }
 }

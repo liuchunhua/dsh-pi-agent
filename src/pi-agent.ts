@@ -5,32 +5,41 @@
  * DSH's frontend, session log, and hooks program against the `Agent`
  * interface (`@deepseek-ai/dsh-agent`); this class satisfies that contract and
  * translates Pi's RPC event stream into DSH's durable session events
- * (`turn/*`, `step/*`, `user/message`, `assistant/chunk`,
- * `assistant/message`, `tool/call`, `tool/result`).
+ * (`turn/*`, `step/*`, `user/message`, `assistant/message`, `tool/call`,
+ * `tool/result`). Streaming deltas are folded into the durable
+ * `assistant/message` event's `stream` field (compact `AssistantStreamRecord[]`)
+ * instead of the removed `assistant/chunk` event type.
  */
 
 import type { Context } from '@deepseek-ai/cordis'
 import { createScope, type Scope, type ScopeKey } from '@deepseek-ai/dsh-scope'
 import {
   agentEvents,
-  Inbox,
   type Agent,
   type AgentOptions,
   type AgentStatus,
+  type Inbox,
+  type InboxTarget,
+  type Model,
+  type ModelSelection,
 } from '@deepseek-ai/dsh-agent'
 import {
+  AssistantStreamAccumulator,
   createAssistantMessage,
   createToolResultMessage,
-  CallId,
+  ToolCallId,
   type AssistantMessage,
+  type AssistantStreamRecord,
   type ContentBlock,
   type StreamChunk,
+  type TimedStreamChunk,
   type UserMessage,
 } from '@deepseek-ai/dsh-llm'
 import type {
   AgentCancelCause,
   Session,
   SessionId,
+  SessionSeq,
   TurnEndReason,
 } from '@deepseek-ai/dsh-session'
 import { PiRpcClient, type PiEvent } from './rpc-client.ts'
@@ -43,6 +52,70 @@ export interface PiAgentOptions {
   rpc: PiRpcClient
   /** Working directory reported on the session header. */
   cwd: string
+}
+
+/** PiAgent's own pending-work queue behind the `Inbox` interface. */
+class PiInbox implements Inbox {
+  private readonly turnQueue: UserMessage[] = []
+  private readonly stepQueue: UserMessage[] = []
+
+  constructor(
+    private readonly emitInserted: (message: UserMessage) => void,
+    private readonly emitDiscarded: (message: UserMessage) => void,
+    private readonly emitClaimed: (message: UserMessage, turn: number) => void,
+  ) {}
+
+  get nextTurn(): readonly UserMessage[] {
+    return this.turnQueue
+  }
+
+  get nextStep(): readonly UserMessage[] {
+    return this.stepQueue
+  }
+
+  clear(): void {
+    for (const message of this.stepQueue.splice(0)) this.emitDiscarded(message)
+    for (const message of this.turnQueue.splice(0)) this.emitDiscarded(message)
+  }
+
+  append(target: InboxTarget, message: UserMessage): void {
+    (target === 'next-turn' ? this.turnQueue : this.stepQueue).push(message)
+    this.emitInserted(message)
+  }
+
+  prepend(target: InboxTarget, message: UserMessage): void {
+    (target === 'next-turn' ? this.turnQueue : this.stepQueue).unshift(message)
+    this.emitInserted(message)
+  }
+
+  replace(messageId: UserMessage['id'], newMessage: UserMessage): boolean {
+    for (const list of [this.turnQueue, this.stepQueue]) {
+      const index = list.findIndex((message) => message.id === messageId)
+      if (index === -1) continue
+      list[index] = newMessage
+      return true
+    }
+    return false
+  }
+
+  remove(messageId: UserMessage['id']): boolean {
+    for (const list of [this.turnQueue, this.stepQueue]) {
+      const index = list.findIndex((message) => message.id === messageId)
+      if (index === -1) continue
+      const [message] = list.splice(index, 1)
+      this.emitClaimed(message, 0)
+      return true
+    }
+    return false
+  }
+
+  splice(target: InboxTarget, start: number, deleteCount: number, inserted: UserMessage[]): UserMessage[] {
+    const list = target === 'next-turn' ? this.turnQueue : this.stepQueue
+    const removed = list.splice(start, deleteCount, ...inserted)
+    for (const message of removed) this.emitDiscarded(message)
+    for (const message of inserted) this.emitInserted(message)
+    return removed
+  }
 }
 
 /** Map a Pi assistant content block to a DSH content block. */
@@ -63,7 +136,7 @@ function convertBlock(block: unknown): ContentBlock | undefined {
       const args = tool.arguments
       return {
         type: 'tool-call',
-        id: CallId(String(tool.id ?? '')),
+        id: ToolCallId(String(tool.id ?? '')),
         name: String(tool.name ?? ''),
         arguments: typeof args === 'string' ? args : JSON.stringify(args ?? {}),
       }
@@ -100,6 +173,7 @@ export class PiAgent implements Agent {
   readonly options: AgentOptions
   readonly session: Session
   readonly inbox: Inbox
+  readonly model: Model
   readonly ctx: Context
 
   private readonly rpc: PiRpcClient
@@ -118,10 +192,11 @@ export class PiAgent implements Agent {
   private firstAssistant = true
   private aborted = false
   private settleResolvers: (() => void)[] = []
-  private chunkSeqs: number[] = []
-  private readonly toolCallSeqs = new Map<string, number>()
+  private streamAccumulator = new AssistantStreamAccumulator()
+  private readonly toolCallSeqs = new Map<string, SessionSeq>()
   private currentProvider = ''
   private currentModel = ''
+  private selectedSelection: Readonly<ModelSelection> | undefined
 
   constructor(options: PiAgentOptions) {
     this.rpc = options.rpc
@@ -136,11 +211,21 @@ export class PiAgent implements Agent {
     this.scope = createScope(options.ctx, this)
     this.ctx = this.scope.ctx.extend({ agent: this })
     this.disposeScope = () => void this.scope.dispose()
-    this.inbox = new Inbox(this.session, {
-      inserted: (message) => this.dispatch.emit('agent/inbox/inserted', { message }),
-      discarded: (message) => this.dispatch.emit('agent/inbox/discarded', { message }),
-      claimed: (message, turn) => this.dispatch.emit('agent/inbox/claimed', { message, turn }),
-    })
+    this.inbox = new PiInbox(
+      (message) => this.dispatch.emit('agent/inbox/inserted', { message }),
+      (message) => this.dispatch.emit('agent/inbox/discarded', { message }),
+      (message, turn) => this.dispatch.emit('agent/inbox/claimed', { message, turn }),
+    )
+    this.model = {
+      current: () => this.selectedSelection ?? (this.options.provider !== undefined && this.options.model !== undefined
+        ? { provider: this.options.provider, model: this.options.model }
+        : undefined),
+      select: (selection) => {
+        this.selectedSelection = selection
+        if (selection.provider !== undefined) this.currentProvider = selection.provider
+        if (selection.model !== undefined) this.currentModel = selection.model
+      },
+    }
     this.dispatch = agentEvents(options.ctx, this)
     this.unwatch = this.rpc.onEvent((event) => this.onPiEvent(event))
     this.emitStatus('idle')
@@ -162,7 +247,7 @@ export class PiAgent implements Agent {
 
   // ---- Agent interface: message intake ----
 
-  send(message: UserMessage, target: 'next-turn' | 'next-step', wakeup: boolean): void {
+  send(message: UserMessage, target: InboxTarget, wakeup: boolean): void {
     this.inbox.append(target, message)
     if (wakeup) void this.drive()
   }
@@ -232,7 +317,6 @@ export class PiAgent implements Agent {
     this.step = 0
     this.firstAssistant = true
     this.aborted = false
-    this.chunkSeqs = []
     const turn = this.turn
     let endReason: TurnEndReason = { kind: 'completed' }
     try {
@@ -273,7 +357,7 @@ export class PiAgent implements Agent {
     if (this.stepOpen) return
     this.step += 1
     this.stepOpen = true
-    this.chunkSeqs = []
+    this.streamAccumulator = new AssistantStreamAccumulator()
     this.session.append('step/start', { turn: this.turn, step: this.step })
   }
 
@@ -323,7 +407,7 @@ export class PiAgent implements Agent {
             const chunk: StreamChunk = {
               type: 'tool-call-delta',
               index,
-              id: CallId(String(tool?.id ?? '')),
+              id: ToolCallId(String(tool?.id ?? '')),
               ...(tool?.name !== undefined ? { name: tool.name } : {}),
               argumentsDelta: assistantEvent.delta ?? '',
             }
@@ -356,14 +440,15 @@ export class PiAgent implements Agent {
               content: blocks,
               source: { provider: sourceProvider, model: sourceModel },
             }),
+            stream: this.streamAccumulator.snapshot() as AssistantStreamRecord[],
           },
-          { surfaceOp: 'append', sourceEventSeqs: this.chunkSeqs },
+          { surfaceOp: 'append' },
         )
         return
       }
       case 'tool_execution_start': {
         const start = event as { toolCallId?: unknown; toolName?: unknown; args?: unknown }
-        const callId = CallId(String(start.toolCallId ?? ''))
+        const callId = ToolCallId(String(start.toolCallId ?? ''))
         const name = String(start.toolName ?? '')
         const args = start.args
         const argumentsText = typeof args === 'string' ? args : JSON.stringify(args ?? {})
@@ -373,7 +458,7 @@ export class PiAgent implements Agent {
       }
       case 'tool_execution_end': {
         const end = event as { toolCallId?: unknown; toolName?: unknown; result?: unknown; isError?: boolean }
-        const callId = CallId(String(end.toolCallId ?? ''))
+        const callId = ToolCallId(String(end.toolCallId ?? ''))
         const resultText = typeof end.result === 'string'
           ? end.result
           : JSON.stringify(end.result ?? '')
@@ -408,7 +493,8 @@ export class PiAgent implements Agent {
   }
 
   private appendChunk(chunk: StreamChunk): void {
-    this.chunkSeqs.push(this.session.append('assistant/chunk', { turn: this.turn, step: this.step, chunk }).seq)
+    const timed: TimedStreamChunk = { time: Date.now(), chunk }
+    this.streamAccumulator.push(timed)
   }
 
   /** Tear down: stop Pi and unwind the scoped context. */

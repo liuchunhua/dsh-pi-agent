@@ -71,17 +71,27 @@ Separate config from the main loop: the provider plugin is its own profile row, 
         piPath: 'pi'                  # defaults to PATH lookup
         model: 'provider/model'      # omit for pi's configured default
         timeoutMs: 600000
+        mirrorSession: true           # mirror the run into an inspectable DSH session
 
     - id: tool-subagent
       name: '@deepseek-ai/dsh-tool-subagent'
       config:
         provider: pi                  # 'spawn'/'fork' for DSH-native children
         toolName: subagent
-        backgroundMode: one-shot
         maxDepth: 'provider-managed'
 ```
 
-Each delegation spawns a fresh `pi -p <task>` in the parent session's working directory: bare Pi system prompt, its own tools, its own `AGENTS.md` discovery. Nothing from the parent conversation, persona, or tool surface crosses the process boundary — `inheritsParentContext: false`, zero prompt collision.
+Each delegation spawns a fresh headless `pi --mode rpc` child in the parent session's working directory: bare Pi system prompt, its own tools, its own `AGENTS.md` discovery. Nothing from the parent conversation, persona, or tool surface crosses the process boundary — `inheritsParentContext: false`, zero prompt collision.
+
+RPC keeps a live command channel to the child, so the provider supports:
+
+- **Per-run model routing** — `capabilities.agentOptions`: when the delegating call (or this provider's `model` config) names a `provider/model`, the child is re-routed via Pi's `set_model` before the prompt; an unknown route degrades to Pi's default with a warning in the host log.
+- **Structured output** — `capabilities.outputSchema`: when the caller supplies an `outputSchema`, the instruction to answer with one JSON value (plus the schema) rides along with the task, and the child's final JSON reply is validated locally against the seam's enforced schema subset (`type`, `properties`/`required`/`additionalProperties`, `items`, `enum`/`const`, exactly-one `oneOf`). A valid reply yields `SubagentResult.structured`; an invalid one settles the run as `stopReason: 'error'` with the violations in `diagnostic`.
+- **Graceful abort** — `abort` stops the run without killing the process; the provider returns whatever assistant text the child had already produced, with `stopReason: 'aborted'`.
+- **Bounded teardown** — every run ends with SIGTERM, escalating to SIGKILL if the child does not exit within a short grace window.
+- **Inspectable transcript** — `mirrorSession` (default on): while the child runs, its RPC event stream is mirrored into a real DSH session (`turn/start`, `user/message`, `assistant/message`, `tool/call`, `tool/result`, `turn/end`). The run id *is* that session id, and the session is an ordinary top-level session, so a completed delegation can be opened from the session list and replayed like any in-process transcript. If the mirror cannot be created the run continues normally ("continues without it" warning in the host log).
+
+To expose the model fields on the tool itself, set `modelSelection: true` on `tool-subagent` (requires the provider's `agentOptions` capability, which this provider declares). `outputSchema` is a seam-level capability: pass the schema to `ctx.subagents.startActivation(...)` from a tool or workflow that wants structured results.
 
 ## Requirements
 

@@ -4,11 +4,10 @@
  *
  * When this plugin is loaded, every new session the frontend creates is
  * driven by a Pi child process (`pi --mode rpc`) instead of DSH's own
- * `dsh-agent-loop`. The factory mints the session, the scoped PiAgent, and
- * the Pi RPC child, then publishes both through the same ordered boundary the
- * default loop uses (`session/created`, `agent/created`,
- * `agent/session-start`), so DSH's frontend, hooks, and session log work
- * unchanged.
+ * `dsh-agent-loop`. The factory mints the session data, the scoped PiAgent,
+ * and the Pi RPC child, then publishes both through the same ordered
+ * boundary the default loop uses (`agent/created` via `agents.announce`),
+ * so DSH's frontend, hooks, and session log work unchanged.
  *
  * To fall back to DSH's own loop, disable this plugin's entry (or the
  * profile patch inserting it) — the default `agent-loop` factory remains
@@ -17,15 +16,16 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import {
-  emitAgentEvent,
   type AgentFactory,
   type AgentHandle,
   type AgentOptions,
+  type CreateAgentFromDataOptions,
   type CreateAgentOptions,
   type ResumeAgentOptions,
 } from '@deepseek-ai/dsh-agent'
-import { createScope, scopeOf, type ScopeKey } from '@deepseek-ai/dsh-scope'
+import { createScope, type ScopeKey } from '@deepseek-ai/dsh-scope'
 import type { Session, SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionData } from '@deepseek-ai/dsh-session-data'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { buildPiSessionFile } from './history.ts'
@@ -60,11 +60,18 @@ export class PiAgentFactory implements AgentFactory {
     this.options.trace?.(`createAgent id=${String(id)} meta=${JSON.stringify(options.meta)}`)
     const cwd = options.meta?.cwd ?? this.options.cwd
     try {
-      const session = this.registryCtx.sessions.prepare(id, {
-        ...options.meta === undefined ? {} : { meta: options.meta },
-        ...options.seed === undefined ? {} : { seed: options.seed },
-      })
-        const handle = await this.assembleAndPublish(ownerCtx, id, session, cwd, options.agentOptions, options.signal, options.setup)
+      // Mint the durable session data (seed/inherited events ride along in
+      // `options`), then hand it to the Session Store. The data object owns
+      // the persistence write stream until teardown closes it.
+      const data = await this.registryCtx.sessionData.create(id, options.meta, options)
+      let session: Session
+      try {
+        session = this.registryCtx.sessions.prepare(data, { mode: 'create' })
+      } catch (error: unknown) {
+        await data.close().catch(() => undefined)
+        throw error
+      }
+      const handle = await this.assembleAndPublish(ownerCtx, id, session, data, cwd, options.agentOptions, options.signal, options.setup, 'startup')
       this.options.trace?.(`createAgent OK id=${String(id)}`)
       return handle
     } catch (error: unknown) {
@@ -81,18 +88,61 @@ export class PiAgentFactory implements AgentFactory {
     const id = options.resumeSessionId
     this.options.trace?.(`resume id=${String(id)}`)
     try {
-      const preparation = await persistence.prepare(id)
+      // Open the persisted log for writing, restore it into the Session
+      // Store, and flush any unstored suffix (seed/resume markers, recovery
+      // closers) before the session is entered.
+      const data = await this.registryCtx.sessionData.open(id, { mode: 'write', signal: options.signal })
+      let session: Session
       try {
-        const session = preparation.session
-        const cwd = session.header.cwd ?? this.options.cwd
-      const handle = await this.assembleAndPublish(ownerCtx, id, session, cwd, options.agentOptions, options.signal, options.setup)
-        this.options.trace?.(`resume OK id=${String(id)}`)
-        return handle
-      } finally {
-        preparation[Symbol.dispose]()
+        session = this.registryCtx.sessions.prepare(data, { mode: 'restore' })
+        await data.flush()
+      } catch (error: unknown) {
+        await data.close().catch(() => undefined)
+        throw error
       }
+      const cwd = session.header.cwd ?? this.options.cwd
+      const handle = await this.assembleAndPublish(ownerCtx, id, session, data, cwd, options.agentOptions, options.signal, options.setup, 'resume')
+      this.options.trace?.(`resume OK id=${String(id)}`)
+      return handle
     } catch (error: unknown) {
       this.options.trace?.(`resume FAILED id=${String(id)}: ${String(error)}`)
+      throw error
+    }
+  }
+
+  async createFromData(
+    ownerCtx: Context,
+    data: SessionData,
+    options: CreateAgentFromDataOptions,
+  ): Promise<AgentHandle> {
+    // A factory restart re-enters here with already-minted session data; the
+    // store decides create-vs-restore from the mode.
+    let session: Session
+    try {
+      session = this.registryCtx.sessions.prepare(data, { mode: options.mode })
+    } catch (error: unknown) {
+      await data.close().catch(() => undefined)
+      throw error
+    }
+    const id = session.id
+    this.options.trace?.(`createFromData id=${String(id)} mode=${options.mode}`)
+    const cwd = session.header.cwd ?? this.options.cwd
+    try {
+      const handle = await this.assembleAndPublish(
+        ownerCtx,
+        id,
+        session,
+        data,
+        cwd,
+        options.agentOptions,
+        options.signal,
+        options.setup,
+        options.mode === 'create' ? 'startup' : 'resume',
+      )
+      this.options.trace?.(`createFromData OK id=${String(id)}`)
+      return handle
+    } catch (error: unknown) {
+      this.options.trace?.(`createFromData FAILED id=${String(id)}: ${String(error)}`)
       throw error
     }
   }
@@ -102,10 +152,12 @@ export class PiAgentFactory implements AgentFactory {
     ownerCtx: Context,
     id: SessionId,
     session: Session,
+    data: SessionData,
     cwd: string,
     agentOptions: AgentOptions | undefined,
     signal: AbortSignal | undefined,
     setup: CreateAgentOptions['setup'],
+    source: 'startup' | 'resume',
   ): Promise<AgentHandle> {
     ownerCtx.fiber.assertActive()
     if (signal?.aborted) throw new Error(`agent "${id}" creation aborted`)
@@ -126,7 +178,7 @@ export class PiAgentFactory implements AgentFactory {
     // Rebuild the Pi session from DSH's durable log: the child inherits the
     // complete conversation (DSH-native turns and earlier Pi turns alike), so
     // a session handed off mid-stream continues with full context.
-    const sessionFile = buildPiSessionFile({
+    const sessionFile = await buildPiSessionFile({
       session,
       cwd,
       filePath: join(homedir(), '.dsh', 'pi-sessions', `${String(id).replace(/[^\w-]/g, '_')}.jsonl`),
@@ -157,7 +209,7 @@ export class PiAgentFactory implements AgentFactory {
     // commit if any, and only then insert/announce — so no observer can see a
     // partially configured child world. Setup composes, it never drives. It
     // runs inside the try below so a rejection rolls the child back through
-    // the same dispose path (agent, rpc child, scope).
+    // the same dispose path (agent, rpc child, scope, session data).
     let detachSession: (() => void) | undefined
     let detachAgent: (() => void) | undefined
     let disposing: Promise<void> | undefined
@@ -170,7 +222,8 @@ export class PiAgentFactory implements AgentFactory {
           detachAgent?.()
           detachSession?.()
         } finally {
-          // PiAgent.dispose() already unwinds its own scope.
+          // Close the persistence write stream once the child is quiescent.
+          await data.close().catch(() => undefined)
         }
       }
     })())
@@ -182,18 +235,18 @@ export class PiAgentFactory implements AgentFactory {
     try {
       if (setup !== undefined) {
         try {
-          const setupCommit = await setup(agent.ctx)
+          const setupCommit = await setup(agent.ctx, agent)
           setupCommit?.commit()
         } catch (error: unknown) {
           this.options.trace?.(`setup FAILED id=${String(id)}: ${String(error)}`)
           throw error
         }
       }
+      await data.flush()
       detachSession = agent.ctx.sessions.enter(session)
-      detachAgent = this.registryCtx.agents.enter(agent, ownerCtx.agent)
+      detachAgent = this.registryCtx.agents.enter(agent)
       agent.ctx.sessions.announce(session)
-      this.registryCtx.agents.announce(agent)
-      emitAgentEvent(this.registryCtx, agent, 'agent/session-start', { source: 'startup' })
+      await this.registryCtx.agents.announce(agent, source, signal)
       return { agent, dispose: () => dispose().then(() => undefined) }
     } catch (error: unknown) {
       unfollowOwner?.()
