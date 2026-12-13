@@ -1,12 +1,14 @@
 #!/bin/bash
-# pi-docker — run `pi` inside the localhost/pi:1.7.0 container.
+# pi-docker — run `pi` inside a localhost/pi container.
 #
 # Drop-in replacement for the native `pi` binary: dsh-pi-agent's `piPath`
 # config points here, so every `pi -p <task>` (subagent) and
 # `pi --mode rpc` (session) spawn is containerized.
 #
 # Mirrors /mnt/STORE/pi-agent/docker-compose.yml:
-#   - image localhost/pi:1.7.0 (vanilla pi, no extra plugins), network_mode host, shm 1g, mem 6g
+#   - image localhost/pi:1.10.0 (vanilla pi, no extra plugins; rebuilds move the
+#     tag, so an absent pinned tag falls back to localhost/pi:latest with a
+#     warning on stderr), network_mode host, shm 1g, mem 6g
 #   - host cwd bind-mounted to /workspace (the container's working_dir)
 #   - ~/.pi/agent/{sessions,skills,auth,models,trust} persisted
 #     (settings.json is deliberately NOT mounted: the host settings enable
@@ -20,7 +22,20 @@
 set -euo pipefail
 
 PI_COMPOSE_DIR="${PI_COMPOSE_DIR:-/mnt/STORE/pi-agent}"
-IMAGE="${PI_IMAGE:-localhost/pi:1.7.0}"
+REPO="${PI_IMAGE_REPOSITORY:-localhost/pi}"
+PINNED_TAG="${PI_IMAGE_TAG:-1.10.0}"
+IMAGE="${PI_IMAGE:-$REPO:$PINNED_TAG}"
+
+# The local tag tracks whatever was last built; a missing pin is not fatal:
+# fall back to :latest (still a pi image) instead of failing the spawn.
+if ! /usr/local/bin/podman image exists "$IMAGE" 2>/dev/null; then
+  if /usr/local/bin/podman image exists "$REPO:latest" 2>/dev/null; then
+    echo "pi-docker: image $IMAGE not found, falling back to $REPO:latest" >&2
+    IMAGE="$REPO:latest"
+  elif [ -n "${PI_IMAGE:-}" ]; then
+    echo "pi-docker: PI_IMAGE=$PI_IMAGE not found locally" >&2
+  fi
+fi
 
 # API keys / credentials (compose maps these into the container)
 if [ -f "$PI_COMPOSE_DIR/.env" ]; then
