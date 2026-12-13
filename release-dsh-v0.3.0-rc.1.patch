@@ -1,8 +1,8 @@
 diff --git a/packages/client/ui-subagent/src/client/SubagentCatalog.tsx b/packages/client/ui-subagent/src/client/SubagentCatalog.tsx
-index 2de01f1508..12275f3900 100644
+index 48c8a8377c..3dab01237f 100644
 --- a/packages/client/ui-subagent/src/client/SubagentCatalog.tsx
 +++ b/packages/client/ui-subagent/src/client/SubagentCatalog.tsx
-@@ -301,12 +301,16 @@ function CatalogRows({
+@@ -313,12 +313,16 @@ function CatalogRows({
            .join(' · ')
          const dotState = entry.activity === 'running' ? 'ongoing' : completed ? 'done' : 'idle'
  
@@ -21,7 +21,7 @@ index 2de01f1508..12275f3900 100644
            })
            closeCatalog()
          }
-@@ -333,8 +337,8 @@ function CatalogRows({
+@@ -345,8 +349,8 @@ function CatalogRows({
          const row = (
            <div
              role="treeitem"
@@ -32,39 +32,86 @@ index 2de01f1508..12275f3900 100644
              aria-level={level}
              aria-current={isCurrent || undefined}
              aria-label={[primaryLabel, secondary, metrics].filter(value => value !== '').join(' ')}
-@@ -482,11 +486,13 @@ export function subagentActivities(
-   sessionId: SessionId,
- ): SessionActivity[] {
-   const entries = projections[sessionId]?.values.subagentCatalog ?? []
--  return entries.filter(entry => entry.mode !== 'external').map((entry): SessionActivity => {
--    if (isRunning(summaries, statuses, entry.id)) return { id: entry.id, status: 'running' }
--    if (lastTurnCompleted(summaries[entry.id])) return { id: entry.id, status: 'done' }
--    return { id: entry.id, status: 'inactive' }
--  })
-+  return entries
-+    .filter(entry => entry.mode !== 'external' || summaries[entry.id] !== undefined)
-+    .map((entry): SessionActivity => {
-+      if (isRunning(summaries, statuses, entry.id)) return { id: entry.id, status: 'running' }
-+      if (lastTurnCompleted(summaries[entry.id])) return { id: entry.id, status: 'done' }
-+      return { id: entry.id, status: 'inactive' }
-+    })
- }
- 
- /**
-diff --git a/packages/client/ui-subagent/src/client/index.ts b/packages/client/ui-subagent/src/client/index.ts
-index 609005ec63..0f45af42b7 100644
---- a/packages/client/ui-subagent/src/client/index.ts
-+++ b/packages/client/ui-subagent/src/client/index.ts
-@@ -73,7 +73,8 @@ export function apply(ctx: ClientContext): void {
-       id: 'subagents',
-       title: () => t('section.title'),
-       // The section may not be mounted while the source is observed, so the
--      // snapshot reads the catalog facts the section would; external tasks are left out.
-+      // snapshot reads the catalog facts the section would; a bare external
-+      // execution has no child Session to read, so only mirrored ones count.
-       observe: (sessionId) => {
-         let cachedList: ReturnType<typeof ctx.sessions.list.getSnapshot> | undefined
-         let cachedStatus: ReturnType<typeof ctx.uiSession.sessionStatus.getSnapshot> | undefined
+@@ -468,13 +472,13 @@ function isRunning(summaries: SessionListState['byId'], statuses: SessionStatusS
+  * activities, by the rules the catalog marks them with: one that runs is
+  * `running`, one whose last turn completed is `done`, and any other is
+  * `inactive`. Walks already-held descendant catalogs in pre-order (stopping at
+- * `external` leaves, `migration-required` branches, and cycles), keeps each
++ * bare `external` leaves, `migration-required` branches, and cycles), keeps each
+  * descendant's immediate `parentSessionId` for navigation, and marks lineage
+  * via `From:` in hover details.
+  * @param projections - projection snapshots by Session.
+  * @param summaries - Session list rows by id.
+  * @param statuses - live Session statuses.
+- * @param sessionId - Session whose subagent descendants are listed; external tasks are included as static `inactive` items.
++ * @param sessionId - Session whose subagent descendants are listed; bare external tasks stay static, mirrored ones open.
+  * @param options - click handler resolver and translator for hover details.
+  * @returns one flat activity per reachable descendant subagent, in pre-order catalog traversal.
+  */
+@@ -499,28 +503,31 @@ export function subagentActivities(
+       visited.add(entry.id)
+       const external = entry.mode === 'external'
+       const summary = summaries[entry.id]
++      // A mirrored external run has a real child Session behind it: list it as a
++      // normal stop in the activity feed and let its row open that Session.
++      const mirrored = external && summary !== undefined
+       const running = !external && isRunning(summaries, statuses, entry.id)
+-      const timing = external ? undefined : summary?.projectionValues?.subagentTiming
++      const timing = external && !mirrored ? undefined : summary?.projectionValues?.subagentTiming
+       let status: SessionPanelActivityItem['status'] = 'inactive'
+       let time: number
+       if (running) {
+         status = 'running'
+         time = timing?.active?.since ?? entry.createdAt
+-      } else if (!external && summary !== undefined && lastTurnCompleted(summary)) {
++      } else if ((!external || mirrored) && summary !== undefined && lastTurnCompleted(summary)) {
+         status = 'done'
+         time = timing?.lastTurnEndedAt ?? summary.updatedAt
+       } else {
+         time = timing?.lastTurnEndedAt ?? Math.max(summary?.updatedAt ?? 0, entry.createdAt)
+       }
+       const { primaryLabel, secondaryLabel, modeLabel } = describeCatalogEntry(entry, summary, t)
+-      const activityLabel = entryActivityLabel(external, running, status === 'done', t)
++      const activityLabel = entryActivityLabel(external && !mirrored, running, status === 'done', t)
+       let stoppedDurationMs: number | undefined
+       if (!running && timing !== undefined) {
+         stoppedDurationMs = timing.active === undefined
+           ? timing.settledMs
+           : timing.settledMs + Math.max(0, timing.active.through - timing.active.since)
+       }
+-      const totalTokens = external ? undefined : tokenTotal(summary?.projectionValues?.tokenUsage)
++      const totalTokens = external && !mirrored ? undefined : tokenTotal(summary?.projectionValues?.tokenUsage)
+       const hasUsage = totalTokens !== undefined || stoppedDurationMs !== undefined
+       const description: string[] = []
+       if (secondaryLabel !== undefined) description.push(t('hover.name', { name: secondaryLabel }))
+@@ -530,9 +537,16 @@ export function subagentActivities(
+         status,
+         text: primaryLabel,
+         time,
+-        action: external
++        action: external && !mirrored
+           ? undefined
+-          : { kind: 'goto', onClick: openHandler({ parentSessionId, childSessionId: entry.id, mode: entry.mode }) },
++          : {
++            kind: 'goto',
++            onClick: openHandler({
++              parentSessionId,
++              childSessionId: entry.id,
++              mode: entry.mode === 'external' ? 'unknown' : entry.mode,
++            }),
++          },
+         details: {
+           title: primaryLabel,
+           statusText: [activityLabel, modeLabel].filter(value => value !== undefined).join(' · '),
+@@ -542,7 +556,7 @@ export function subagentActivities(
+       })
+       const requiresMigration = summary?.formatStatus === 'migration-required'
+         || projections[entry.id]?.state === 'migration-required'
+-      if (!external && !requiresMigration) {
++      if ((!external || mirrored) && !requiresMigration) {
+         const ancestorLabel = entry.mode === 'continuable' && entry.name !== undefined ? entry.name : primaryLabel
+         visit(entry.id, [...ancestors, ancestorLabel])
+       }
 diff --git a/packages/client/ui-subagent/src/client/sidebar-chat/SidebarChat.module.css b/packages/client/ui-subagent/src/client/sidebar-chat/SidebarChat.module.css
 index 267787e4e5..a192b23d57 100644
 --- a/packages/client/ui-subagent/src/client/sidebar-chat/SidebarChat.module.css
