@@ -54,13 +54,16 @@ Mount in the profile patch layer (`cordis.patch.yml`):
         timeoutMs: 600000
         mirrorSession: true
 
-    - id: tool-subagent
+    - id: tool-subagent-pi
       name: '@deepseek-ai/dsh-tool-subagent'
       config:
-        provider: pi                  # 'spawn'/'fork' for DSH-native children
-        toolName: subagent
+        provider: pi                  # pi engine, separate tool name
+        toolName: subagent_pi
+        modelSelection: false
         maxDepth: 'provider-managed'
 ```
+
+The bundle adds a **second** delegation tool (`subagent_pi`) bound to pi; the preset's native `subagent` (DSH `spawn`/`fork` engines) is left untouched. The model picks `subagent` for DSH-native children and `subagent_pi` for pi children — no preset override needed, because a distinct tool name never collides with the preset's delegation group.
 
 ### Config
 
