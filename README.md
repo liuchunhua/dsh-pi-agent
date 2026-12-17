@@ -1,104 +1,35 @@
 # dsh-pi-agent
 
-Run the [Pi coding agent](https://github.com/earendil-works/pi) ([`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent)) as the agent loop inside [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) ([`@deepseek-ai/dsh`](https://www.npmjs.com/package/@deepseek-ai/dsh)): a DSH `Agent` plugin that drives a headless `pi --mode rpc` child process, so DSH's frontend — session log, hooks, presets, web UI — works unchanged.
+Run the [Pi coding agent](https://github.com/earendil-works/pi) ([`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent)) as a **subagent engine** inside [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) ([`@deepseek-ai/dsh`](https://www.npmjs.com/package/@deepseek-ai/dsh)): a DSH `SubagentProvider` plugin that drives a headless `pi --mode rpc` child process, so the DSH `subagent` tool (and any `ctx.subagents.startActivation(...)` caller) can delegate tasks to Pi.
 
 > **Looking for one of these?**
-> - *"How do I use pi inside DeepSeek Harness / DSH?"* — you are in the right place.
-> - *"Swap the DSH agent-loop for the pi coding agent loop?"* — this plugin replaces the factory with a `pi --mode rpc` child process.
-> - *"Run pi with a web UI / browser frontend?"* — dsh-pi-agent + the official DSH web app gives pi the full web interface: session persistence, hooks, presets, model selection.
-> - *"Use a minimal clean prompt inside DSH?"* — the pi engine keeps its ~300-token system prompt and four tools; DSH's prompt assembly never reaches the model. Zero prompt injection.
+> - *"How do I delegate tasks to pi inside DeepSeek Harness?"* — you are in the right place.
 > - *"Claude Code / Codex subagents inside DSH?"* — DSH already supports those natively; this plugin adds pi as an engine option the same way.
+> - *"Give pi subagents a web-visible transcript?"* — `mirrorSession` mirrors every run into a real DSH session, openable from the session list like an in-process child.
 
 ```
-DSH frontend (sessions, hooks, presets, SQLite persistence, web UI)
+DSH subagent tool / startActivation
         │
-dsh-pi-agent  (this plugin: AgentFactory + event translation + history handoff)
+dsh-pi-agent  (this plugin: provider + rpc client + transcript mirror)
         │  spawn + JSONL over stdio
-        │  commands: set_model / prompt / steer / abort
+        │  commands: set_model / prompt / abort
         ▼
-pi --mode rpc --session <rebuilt-history>   (the Pi agent loop, untouched)
+pi --mode rpc   (the Pi agent loop, one-shot, in its own process)
 ```
 
-On every create/resume the plugin rebuilds a Pi session file from DSH's durable event log and launches the child with `--session`, so the child's context window already holds the full conversation — including turns that ran under DSH's own loop before the switch (see [Mid-session handoff](#mid-session-handoff)).
+Each delegation spawns a fresh headless child in the parent session's working directory: bare Pi system prompt, its own tools (`read`/`bash`/`edit`/`write`), its own `AGENTS.md` discovery. Nothing from the parent conversation, persona, or tool surface crosses the process boundary — `inheritsParentContext: false`, zero prompt collision. The main DSH loop stays untouched: this plugin never calls `ctx.agents.setFactory`.
 
 ## Why
 
-Pi is a minimal harness: a ~300-token system prompt, four tools (`read`/`bash`/`edit`/`write`), and zero mid-session injections. DSH ([DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)) is a plugin-based platform: durable sessions, policies, approval chains, and a full prompt-assembly registry.
+Pi is a minimal harness: a ~300-token system prompt, four tools, and zero mid-session injections. DSH is a plugin-based platform: durable sessions, policies, approval chains, and a full prompt-assembly registry. This plugin gives you **DSH's engineering shell around Pi's clean engine** for delegated tasks: the model inside the child sees exactly what it would see running `pi` directly in the same working directory — no extra prompt sections, no extra tools, no hidden reminders.
 
-This plugin gives you both at once: **DSH's engineering shell around Pi's clean engine.** When the plugin is active, the model sees exactly what it would see running `pi` directly in the same working directory — no extra prompt sections, no extra tools, no hidden reminders. DSH's own prompt assembly (`dsh-system-prompt`) and tool surface are bypassed entirely for sessions driven by this factory.
-
-It also makes a clean A/B experiment: same frontend, same session format, switch the plugin on/off to compare DSH's native loop against the bare Pi loop.
-
-## What changes vs. what doesn't
-
-| Layer | Behavior |
-| --- | --- |
-| System prompt / tools / context | **Untouched** — identical to running `pi` in the same directory (context files like `AGENTS.md` are loaded by Pi itself) |
-| Model routing | `set_model` per session; a delegated subagent's requested model wins over the factory default |
-| Steering | DSH `send(..., 'next-turn' \| 'next-step')` maps to Pi's `steer` — inject instructions mid-run |
-| Session persistence | DSH's session events remain the durable source of truth; a Pi session file is rebuilt from them on every create/resume so the child starts with full history |
-| Approval / permissions | Pi's local-trust model applies — Pi tool calls do not pass through DSH's approval chain |
-| Fallback | Disable this plugin's entry and DSH's own `dsh-agent-loop` becomes active again immediately |
-
-## Mid-session handoff
-
-A session does not have to be born under Pi to be driven by it. If a session already ran turns under DSH's own loop (or under an earlier Pi child), resuming it through this plugin picks the conversation up where it left off: DSH's event log (`user/message`, `assistant/message`, `tool/call`, `tool/result`) is converted into a Pi session file and the new child loads it with `--session`, so the full history — earlier DSH-native turns included — lands in its context window.
-
-- DSH remains the single source of truth; the Pi file is a rebuilt snapshot, regenerated on every create/resume (no drift, no duplication).
-- DSH message blocks map natively: `text` → `text`, `reasoning` → `thinking`, `tool-call` → `toolCall` (arguments re-parsed), `tool/result` → `toolResult` (tool name recovered from the call log).
-- Image blocks are currently skipped (attachment refs need the live attachment service); text history carries the context.
-- Session files land under `~/.dsh/pi-sessions/<session-id>.jsonl` for audit.
-
-```
-DSH standard mode:   turn 1 ── turn 2 ── turn 3        (native loop)
-                                        │
-            resume via this plugin ─────┘  rebuild Pi session from DSH log
-                                        ▼
-pi mode:              [history loaded] ── turn 4 ── …  (Pi loop, full context)
-```
-
-## Subagents on Pi
-
-Separate config from the main loop: the provider plugin is its own profile row, and the two engines are independently switchable — `pi` main loop with native subagents, native main loop with `pi` subagents, or both on `pi`.
-
-```yaml
-# Subagent delegation on the Pi engine (independent of the main loop row):
-- insert:
-    - id: subagent-pi
-      name: 'dsh-pi-agent/subagent'
-      config:
-        providerName: pi
-        piPath: 'pi'                  # defaults to PATH lookup
-        model: 'provider/model'      # omit for pi's configured default
-        timeoutMs: 600000
-        mirrorSession: true           # mirror the run into an inspectable DSH session
-
-    - id: tool-subagent
-      name: '@deepseek-ai/dsh-tool-subagent'
-      config:
-        provider: pi                  # 'spawn'/'fork' for DSH-native children
-        toolName: subagent
-        maxDepth: 'provider-managed'
-```
-
-Each delegation spawns a fresh headless `pi --mode rpc` child in the parent session's working directory: bare Pi system prompt, its own tools, its own `AGENTS.md` discovery. Nothing from the parent conversation, persona, or tool surface crosses the process boundary — `inheritsParentContext: false`, zero prompt collision.
-
-RPC keeps a live command channel to the child, so the provider supports:
+## What the provider supports
 
 - **Per-run model routing** — `capabilities.agentOptions`: when the delegating call (or this provider's `model` config) names a `provider/model`, the child is re-routed via Pi's `set_model` before the prompt; an unknown route degrades to Pi's default with a warning in the host log.
 - **Structured output** — `capabilities.outputSchema`: when the caller supplies an `outputSchema`, the instruction to answer with one JSON value (plus the schema) rides along with the task, and the child's final JSON reply is validated locally against the seam's enforced schema subset (`type`, `properties`/`required`/`additionalProperties`, `items`, `enum`/`const`, exactly-one `oneOf`). A valid reply yields `SubagentResult.structured`; an invalid one settles the run as `stopReason: 'error'` with the violations in `diagnostic`.
 - **Graceful abort** — `abort` stops the run without killing the process; the provider returns whatever assistant text the child had already produced, with `stopReason: 'aborted'`.
 - **Bounded teardown** — every run ends with SIGTERM, escalating to SIGKILL if the child does not exit within a short grace window.
-- **Inspectable transcript** — `mirrorSession` (default on): while the child runs, its RPC event stream is mirrored into a real DSH session (`turn/start`, `user/message`, `assistant/message`, `tool/call`, `tool/result`, `turn/end`). The run id *is* that session id, and the session is an ordinary top-level session, so a completed delegation can be opened from the session list and replayed like any in-process transcript. If the mirror cannot be created the run continues normally ("continues without it" warning in the host log).
-
-To expose the model fields on the tool itself, set `modelSelection: true` on `tool-subagent` (requires the provider's `agentOptions` capability, which this provider declares). `outputSchema` is a seam-level capability: pass the schema to `ctx.subagents.startActivation(...)` from a tool or workflow that wants structured results.
-
-## Requirements
-
-- Node.js ≥ 20
-- [`pi`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) (`npm i -g @earendil-works/pi-coding-agent`) on `PATH` (or pass `piPath`)
-- [DSH](https://www.npmjs.com/package/@deepseek-ai/dsh) (`npm i -g @deepseek-ai/dsh`) with a profile exposing `sessions` and `agents` services (the standard frontend assembly)
-- Peer deps: `@deepseek-ai/cordis`, `@deepseek-ai/dsh-agent`, `@deepseek-ai/dsh-llm`, `@deepseek-ai/dsh-scope`, `@deepseek-ai/dsh-session`
+- **Inspectable transcript** — `mirrorSession` (default on): while the child runs, its RPC event stream is mirrored into a real DSH session (`turn/start`, `user/message`, `assistant/message` with token usage, `tool/call`, `tool/result`, `turn/end`). The run id *is* that session id, so a completed delegation can be opened from the session list and replayed like any in-process transcript. If the mirror cannot be created the run continues normally ("continues without it" warning in the host log).
 
 ## Install
 
@@ -108,40 +39,51 @@ npm install dsh-pi-agent
 
 The package is on the npm registry ([dsh-pi-agent](https://www.npmjs.com/package/dsh-pi-agent)). Mount it from any DSH profile (see [dsh-pi](https://github.com/Micheleww/dsh-pi) for a ready-made web profile).
 
-Related: the [pi ecosystem](https://github.com/earendil-works/pi) also has [pi-gui](https://github.com/minghinmatthewlam/pi-gui), [pi-hosts](https://github.com/hunvreus/pi-hosts), [pi-zentui](https://www.npmjs.com/package/pi-zentui); DSH natively bridges [Claude Code](https://www.npmjs.com/package/@deepseek-ai/dsh-subagent-claude-code) and [Codex](https://www.npmjs.com/package/@deepseek-ai/dsh-subagent-codex) as subagent engines — dsh-pi-agent adds **pi** as an engine and loop option the same way.
-
 ## Usage
 
 Mount in the profile patch layer (`cordis.patch.yml`):
 
 ```yaml
-# Use the Pi loop for all new sessions.
 - insert:
-    - id: pi-agent
+    - id: subagent-pi
       name: 'dsh-pi-agent'
       config:
-        piPath: 'pi'                      # or an absolute path
-        cwd: '/path/to/your/project'      # working directory for Pi sessions
-        model: 'anthropic/claude-sonnet-4-5'  # provider/model route
-        debug: false
+        providerName: pi
+        piPath: 'pi'                  # or an absolute path (e.g. a wrapper)
+        model: 'provider/model'        # omit for pi's configured default
+        timeoutMs: 600000
+        mirrorSession: true
 
-# Fall back to DSH's own loop: disable this entry and re-enable agent-loop.
-# - id: pi-agent
-#   disabled: true
+    - id: tool-subagent
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: pi                  # 'spawn'/'fork' for DSH-native children
+        toolName: subagent
+        maxDepth: 'provider-managed'
 ```
 
 ### Config
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `piPath` | `string` | `'pi'` | Pi executable; resolved from `PATH` |
-| `cwd` | `string` | `process.cwd()` | Working directory for Pi sessions |
-| `model` | `string` | — | Pi model route (`provider/model`) |
-| `debug` | `boolean` | `false` | Append protocol diagnostics to `/tmp/dsh-pi-agent.log` |
+| `providerName` | `string` | `'pi'` | Provider name on `ctx.subagents` (unique per mounted instance) |
+| `piPath` | `string` | `'pi'` | Pi executable; resolved from `PATH` (or a wrapper script) |
+| `cwd` | `string` | parent session's cwd | Working directory override for children |
+| `model` | `string` | — | Provider-level model route (`provider/model`) |
+| `args` | `string[]` | — | Extra pi CLI args (e.g. `--append-system-prompt <file>` injects a system prompt into every child) |
+| `timeoutMs` | `number` | `600000` | Maximum wall-clock time for one run |
+| `mirrorSession` | `boolean` | `true` | Mirror the run into an inspectable DSH session |
 
-## Debugging
+To expose the model fields on the tool itself, set `modelSelection: true` on `tool-subagent` (requires the provider's `agentOptions` capability, which this provider declares). `outputSchema` is a seam-level capability: pass the schema to `ctx.subagents.startActivation(...)` from a tool or workflow that wants structured results.
 
-Set `debug: true` (or mount with a `logger`): every RPC command, event, child-process exit, and factory lifecycle step is appended to `/tmp/dsh-pi-agent.log`. Pi's own stderr is forwarded into the same log.
+## Requirements
+
+- Node.js ≥ 20
+- [`pi`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) (`npm i -g @earendil-works/pi-coding-agent`) on `PATH` (or pass `piPath`)
+- [DSH](https://www.npmjs.com/package/@deepseek-ai/dsh) (`npm i -g @deepseek-ai/dsh`) with a profile exposing `sessions` and `subagents` services (the standard subagent assembly)
+- Peer deps: `@deepseek-ai/cordis`, `@deepseek-ai/dsh-llm`, `@deepseek-ai/dsh-session`, `@deepseek-ai/dsh-subagent`
+
+Related: the [pi ecosystem](https://github.com/earendil-works/pi) also has [pi-gui](https://github.com/minghinmatthewlam/pi-gui), [pi-hosts](https://github.com/hunvreus/pi-hosts), [pi-zentui](https://www.npmjs.com/package/pi-zentui); DSH natively bridges [Claude Code](https://www.npmjs.com/package/@deepseek-ai/dsh-subagent-claude-code) and [Codex](https://www.npmjs.com/package/@deepseek-ai/dsh-subagent-codex) as subagent engines — dsh-pi-agent adds **pi** as an engine the same way.
 
 ## License
 

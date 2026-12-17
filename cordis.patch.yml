@@ -1,13 +1,15 @@
 - insert:
-    - id: pi-agent
-      name: 'dsh-pi-agent'
-      config:
-        piPath: 'pi'
-        debug: true
-
     - id: subagent-pi
-      name: 'dsh-pi-agent/subagent'
+      name: 'dsh-pi-agent'
       config:
         providerName: pi
         piPath: 'pi'
         timeoutMs: 600000
+        mirrorSession: true
+
+    - id: tool-subagent
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: pi
+        toolName: subagent
+        maxDepth: 'provider-managed'
