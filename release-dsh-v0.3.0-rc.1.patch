@@ -1,5 +1,5 @@
 diff --git a/packages/client/ui-subagent/src/client/SubagentCatalog.tsx b/packages/client/ui-subagent/src/client/SubagentCatalog.tsx
-index 48c8a8377c..3dab01237f 100644
+index 48c8a8377c..ca2c4c8cf7 100644
 --- a/packages/client/ui-subagent/src/client/SubagentCatalog.tsx
 +++ b/packages/client/ui-subagent/src/client/SubagentCatalog.tsx
 @@ -313,12 +313,16 @@ function CatalogRows({
@@ -48,15 +48,19 @@ index 48c8a8377c..3dab01237f 100644
   * @param options - click handler resolver and translator for hover details.
   * @returns one flat activity per reachable descendant subagent, in pre-order catalog traversal.
   */
-@@ -499,28 +503,31 @@ export function subagentActivities(
+@@ -499,28 +503,34 @@ export function subagentActivities(
        visited.add(entry.id)
        const external = entry.mode === 'external'
        const summary = summaries[entry.id]
+-      const running = !external && isRunning(summaries, statuses, entry.id)
+-      const timing = external ? undefined : summary?.projectionValues?.subagentTiming
 +      // A mirrored external run has a real child Session behind it: list it as a
 +      // normal stop in the activity feed and let its row open that Session.
 +      const mirrored = external && summary !== undefined
-       const running = !external && isRunning(summaries, statuses, entry.id)
--      const timing = external ? undefined : summary?.projectionValues?.subagentTiming
++      // A mirrored external run has a live Session behind it, so it runs and
++      // settles like a local child; a bare external execution has no Session
++      // to watch and stays static.
++      const running = (!external || mirrored) && isRunning(summaries, statuses, entry.id)
 +      const timing = external && !mirrored ? undefined : summary?.projectionValues?.subagentTiming
        let status: SessionPanelActivityItem['status'] = 'inactive'
        let time: number
@@ -84,7 +88,7 @@ index 48c8a8377c..3dab01237f 100644
        const hasUsage = totalTokens !== undefined || stoppedDurationMs !== undefined
        const description: string[] = []
        if (secondaryLabel !== undefined) description.push(t('hover.name', { name: secondaryLabel }))
-@@ -530,9 +537,16 @@ export function subagentActivities(
+@@ -530,9 +540,16 @@ export function subagentActivities(
          status,
          text: primaryLabel,
          time,
@@ -103,7 +107,7 @@ index 48c8a8377c..3dab01237f 100644
          details: {
            title: primaryLabel,
            statusText: [activityLabel, modeLabel].filter(value => value !== undefined).join(' · '),
-@@ -542,7 +556,7 @@ export function subagentActivities(
+@@ -542,7 +559,7 @@ export function subagentActivities(
        })
        const requiresMigration = summary?.formatStatus === 'migration-required'
          || projections[entry.id]?.state === 'migration-required'
