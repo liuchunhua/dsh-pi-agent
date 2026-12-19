@@ -3,7 +3,7 @@
  * received, and the pieces of a DSH `ctx` the plugin actually touches.
  */
 
-import { chmodSync, existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -19,19 +19,45 @@ export const FAKE_PI = join(FIXTURES, 'fake-pi.mjs')
 export const WRAPPING_PI = join(FIXTURES, 'wrapping-pi.sh')
 /** The same, with the end of stdin swallowed too: only a signal to the whole process group stops pi. */
 export const WRAPPING_PI_NOEOF = join(FIXTURES, 'wrapping-pi-noeof.sh')
-for (const fixture of [FAKE_PI, WRAPPING_PI, WRAPPING_PI_NOEOF]) chmodSync(fixture, 0o755)
+/** A fake container runtime that records its command line and runs the fake pi as the container. */
+export const FAKE_RUNTIME = join(FIXTURES, 'fake-runtime.mjs')
+for (const fixture of [FAKE_PI, WRAPPING_PI, WRAPPING_PI_NOEOF, FAKE_RUNTIME]) chmodSync(fixture, 0o755)
+
+/**
+ * A directory of this test process's own under the system temp directory,
+ * removed when the process ends — however it ends.
+ */
+export function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  process.on('exit', () => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
 
 // One log per test process: `node --test` runs every test file in its own process.
-const logFile = join(mkdtempSync(join(tmpdir(), 'dsh-pi-agent-')), 'fake-pi.log')
+const logFile = join(tempDir('dsh-pi-agent-log-'), 'fake-pi.log')
 process.env.FAKE_PI_LOG = logFile
 
-/** What the fake `pi` received since a mark: its `args …` line, then one `recv …` line per command. */
+/** What the fake `pi` received since a mark: its `args …` line, then one `recv …` line per command. The fake runtime appends `runtime …` lines to the same log. */
 export const fakePi = {
   mark: (): number => {
     if (!existsSync(logFile)) writeFileSync(logFile, '')
     return statSync(logFile).size
   },
   since: (mark: number): string[] => readFileSync(logFile).subarray(mark).toString().split('\n').filter((line) => line !== ''),
+}
+
+/** One `run` the fake runtime was given: its options, the image, and the command that followed. */
+export interface RuntimeRun {
+  options: string[]
+  image: string
+  command: string[]
+}
+
+/** The first `run` the fake runtime recorded in `lines`; the image and the command are what followed its options. */
+export function runtimeRun(lines: readonly string[]): RuntimeRun {
+  const line = lines.find(item => item.startsWith('runtime run '))
+  if (line === undefined) throw new Error(`the fake runtime was not asked to run anything in:\n${lines.join('\n')}`)
+  return JSON.parse(line.slice('runtime run '.length)) as RuntimeRun
 }
 
 /** Race a promise against a deadline, so a hung run fails its test instead of stalling the suite. */
@@ -68,18 +94,33 @@ export function mount(config: Config, services: Record<string, unknown> = {}): H
   return { log, provider: registered }
 }
 
-const CHILD_CWD = tmpdir()
+/** The working directory every test request starts in. */
+export const CHILD_CWD = tmpdir()
 
 /** A start request from a parent session that works in the temp directory. */
 export function request(signal: AbortSignal, prompt = 'do the task', extra: Record<string, unknown> = {}): ResolvedSubagentStartRequest {
-  return {
+  const catalogRows: unknown[] = []
+  const requested = {
     cwd: CHILD_CWD,
     prompt: [{ type: 'text', text: prompt }],
-    parent: { session: { id: SessionId('parent-session'), header: { cwd: CHILD_CWD, delegationDepth: 0 } } },
+    parent: {
+      session: {
+        id: SessionId('parent-session'),
+        header: { cwd: CHILD_CWD, delegationDepth: 0 },
+        // The provider appends the mirrored run's catalog row to its parent.
+        append: (type: string, payload: unknown) => {
+          if (type === 'subagent/catalog') catalogRows.push(payload)
+          return { type, payload, seq: catalogRows.length, options: undefined }
+        },
+      },
+    },
     signal,
     label: 'test run',
     ...extra,
-  } as unknown as ResolvedSubagentStartRequest
+  } as unknown as ResolvedSubagentStartRequest & { __catalogRows: unknown[] }
+  // The test's handle on what the provider appended to this parent.
+  requested.__catalogRows = catalogRows
+  return requested
 }
 
 export const freshSignal = (): AbortSignal => new AbortController().signal

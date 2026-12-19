@@ -18,6 +18,7 @@
 //   [[unparseable]]           Pi cannot read the command (a line cut at 4095 bytes)
 //   [[refused]]               Pi refuses the prompt (another run is still going)
 //   [[close-stdin]]           Pi shuts its input descriptor once the run has started
+//   [[wedged]]                the run never settles: SIGTERM, `abort` and the end of stdin are all ignored
 //   [[unicode]]               the reply holds U+2028/U+2029, on a CRLF line in two chunks
 //
 // It follows Pi's real sequencing: `prompt` is answered when the run is
@@ -27,8 +28,11 @@
 //
 // Every command it receives is appended to $FAKE_PI_LOG so tests can assert
 // on order and absence. FAKE_PI_STARTUP_MS delays the set_model response,
-// FAKE_PI_ANSWER_MS the prompt response, and FAKE_PI_PIDFILE names a file that
-// gets the process's pid.
+// FAKE_PI_ANSWER_MS the prompt response, FAKE_PI_PIDFILE names a file that
+// gets the process's pid, and FAKE_PI_ENV_PROBE names a variable whose value
+// is logged at start, and FAKE_PI_MAX_THINKING is the highest thinking level
+// the model supports (default `max`): a level above it is clamped, as pi
+// clamps to the model.
 
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, closeSync, writeFileSync, writeSync } from 'node:fs'
@@ -37,6 +41,12 @@ import { createInterface } from 'node:readline'
 const log = (line) => {
   if (process.env.FAKE_PI_LOG) appendFileSync(process.env.FAKE_PI_LOG, `${line}\n`)
 }
+const env = process.env
+// Pi's thinking levels, least to most.
+const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+/** The model pi is on, and the thinking level it settled on. */
+let currentModel = null
+let thinkingLevel = 'medium'
 // Straight to the descriptor: lines written in pieces must not be reordered behind the stream's buffer.
 const out = (object) => { writeSync(1, `${JSON.stringify(object)}\n`) }
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -174,6 +184,16 @@ async function runPrompt(id, task) {
   }
   out({ type: 'response', id, command: 'prompt', success: true, data: { disposition } })
   if (disposition === 'handled') return
+  if (tagged(task, 'wedged')) {
+    // Nothing short of a SIGKILL stops this one — the container a runtime's
+    // own death leaves running.
+    keepRunning = true
+    process.removeAllListeners('SIGTERM')
+    process.on('SIGTERM', () => {})
+    out({ type: 'agent_start' })
+    setInterval(() => {}, 1000)
+    return
+  }
   if (tagged(task, 'close-stdin')) {
     // Shut at the descriptor, which is what leaves a host's next write failing
     // with EPIPE; a stream that merely stops reading takes writes silently.
@@ -222,6 +242,7 @@ async function runPrompt(id, task) {
 }
 
 log(`args ${process.argv.slice(2).join(' ')}`)
+if (process.env.FAKE_PI_ENV_PROBE !== undefined) log(`env ${process.env[process.env.FAKE_PI_ENV_PROBE] ?? '(unset)'}`)
 const lines = createInterface({ input: process.stdin })
 lines.on('line', async (line) => {
   const command = JSON.parse(line)
@@ -235,7 +256,24 @@ lines.on('line', async (line) => {
     log(`recv set_model ${command.provider}/${command.modelId}`)
     await delay(Number(process.env.FAKE_PI_STARTUP_MS ?? 0))
     if (command.modelId === 'unknown') respond(false, { error: `Model not found: ${command.provider}/${command.modelId}` })
-    else respond(true, { data: { provider: command.provider, id: command.modelId } })
+    else {
+      currentModel = { provider: command.provider, id: command.modelId }
+      respond(true, { data: currentModel })
+    }
+    return
+  }
+  if (command.type === 'set_thinking_level') {
+    // Pi answers every level, clamping it to what the model supports.
+    const highest = THINKING_LEVELS.indexOf(env.FAKE_PI_MAX_THINKING ?? 'max')
+    thinkingLevel = THINKING_LEVELS[Math.min(THINKING_LEVELS.indexOf(command.level), highest)]
+    log(`recv set_thinking_level ${command.level}`)
+    respond(true)
+    return
+  }
+  if (command.type === 'get_state') {
+    // What pi reports of itself; the level is the one it settled on.
+    log('recv get_state')
+    respond(true, { data: { model: currentModel, thinkingLevel, isStreaming: false } })
     return
   }
   if (command.type === 'abort') {

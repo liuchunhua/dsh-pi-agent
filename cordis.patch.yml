@@ -6,6 +6,9 @@
         piPath: 'pi'
         timeoutMs: 600000
         mirrorSession: true
+        # Container mode (`container`: an image in place of `piPath`) and
+        # profiles the model picks per call (`profiles`, listed on the tool
+        # with `allowedAgentPresets`) are opt-in; the README has them.
 
     # A second delegation tool bound to pi. The preset-standard group's
     # `subagent` (provider: spawn) stays native and untouched; the model
@@ -15,5 +18,9 @@
       config:
         provider: pi
         toolName: subagent_pi
+        description: >-
+          Delegates to the pi coding-agent engine (an out-of-process child run
+          inside the pi-docker container). Pick this tool for pi-engine children;
+          use the native `subagent` tool for default DSH-native children.
         modelSelection: false
         maxDepth: 'provider-managed'

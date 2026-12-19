@@ -58,13 +58,35 @@ export interface PiExtensionUiRequest extends PiEvent {
   method: 'select' | 'confirm' | 'input' | 'editor' | 'notify' | 'setStatus' | 'setWidget' | 'setTitle' | 'set_editor_text'
 }
 
+/**
+ * A command line that leads to pi somewhere else — inside a container, behind
+ * a service — given to the client ready to spawn instead of `piPath`.
+ */
+export interface PiLaunch {
+  /** The program to spawn. */
+  command: string
+  /** Everything it is given, through the flags pi itself is started with. */
+  args: readonly string[]
+  /** Environment variables added to the host's own for that program. */
+  env?: Readonly<Record<string, string>>
+  /**
+   * Runs once SIGKILL has been sent to the child's process group, before the
+   * client stops waiting for the child. A SIGKILL cannot be forwarded into a
+   * container: the runtime's own process dies, and whatever it ran may outlive
+   * it — this is where that is cleaned up.
+   */
+  afterKill?: () => Promise<void>
+}
+
 export interface PiRpcClientOptions {
-  /** Pi executable; defaults to `pi` resolved from PATH. */
+  /** Pi executable; defaults to `pi` resolved from PATH. Left alone when `launch` is given. */
   piPath?: string
   /** Working directory for the Pi agent session. */
   cwd: string
-  /** Extra `pi` CLI arguments appended after `--mode rpc --no-session`. */
+  /** Extra `pi` CLI arguments appended after `--mode rpc --no-session`. Left alone when `launch` is given. */
   extraArgs?: readonly string[]
+  /** Starts this command line instead of `piPath --mode rpc --no-session`. */
+  launch?: PiLaunch
   /**
    * How long one command waits for its answer (default 30 s, as in Pi's own
    * client). A child that stops answering fails the command then, instead of
@@ -145,20 +167,25 @@ export class PiRpcClient {
   /** Set once the child is gone — it exited, or never started — with the cause; later commands reject with it. */
   private failure: Error | undefined
   private stopping: Promise<void> | undefined
+  private readonly afterKill?: () => Promise<void>
 
   constructor(options: PiRpcClientOptions) {
     this.cwd = resolve(options.cwd)
     this.responseTimeoutMs = options.responseTimeoutMs ?? DEFAULT_RESPONSE_TIMEOUT_MS
     this.reporter = options.report
     this.logger = options.logger
+    this.afterKill = options.launch?.afterKill
     // The child runs ephemeral: Pi persists nothing of the run.
-    const args = ['--mode', 'rpc', '--no-session', ...options.extraArgs ?? []]
+    const launch = options.launch
+    const command = launch?.command ?? options.piPath ?? 'pi'
+    const args = launch?.args ?? ['--mode', 'rpc', '--no-session', ...options.extraArgs ?? []]
+    const env = launch?.env === undefined ? process.env : { ...process.env, ...launch.env }
     // In a process group of its own, so teardown can signal the process really
-    // running Pi behind a wrapper script: bash does not pass a signal on to
-    // the command it runs.
-    const proc = spawn(options.piPath ?? 'pi', args, {
+    // running Pi behind a wrapper script: bash does not pass a signal on to the
+    // command it runs.
+    const proc = spawn(command, args, {
       cwd: this.cwd,
-      env: process.env,
+      env,
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     })
@@ -395,6 +422,13 @@ export class PiRpcClient {
     this.signal('SIGTERM')
     if (await this.first(exited, graceMs)) return
     this.signal('SIGKILL')
+    // Whatever survived the signal — a container behind its runtime, say — is
+    // the launch's to remove; failing that is reported, never thrown.
+    try {
+      await this.afterKill?.()
+    } catch (error) {
+      this.report(`[pi:shutdown] ${String(error)}`)
+    }
     if (!(await this.first(exited, 2000))) {
       this.events.off('exit', onExit)
       this.report('[pi:shutdown] the child outlived SIGKILL; no longer waiting for it')

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
-import { PiRpcClient, type PiEvent, type PiExitInfo } from '../src/rpc-client.ts'
-import { FAKE_PI, WRAPPING_PI, WRAPPING_PI_NOEOF, fakePi, within } from './helpers.ts'
+import { removeContainer } from '../src/container.ts'
+import { PiRpcClient, type PiEvent, type PiExitInfo, type PiLaunch } from '../src/rpc-client.ts'
+import { FAKE_PI, FAKE_RUNTIME, WRAPPING_PI, WRAPPING_PI_NOEOF, fakePi, tempDir, within } from './helpers.ts'
 
 /** A promise that resolves on the first event of one type. */
 function nextEvent(client: PiRpcClient, type: string): Promise<void> {
@@ -236,7 +236,7 @@ test('delivers the last lines a child wrote before its exit is reported', async 
 
 /** Start pi through `launcher`, a run in flight, and stop it: the process really running pi must be gone. */
 async function assertTeardownReachesPi(launcher: string): Promise<void> {
-  const pidFile = join(mkdtempSync(join(tmpdir(), 'dsh-pi-agent-wrapper-')), 'pid')
+  const pidFile = join(tempDir('dsh-pi-agent-wrapper-'), 'pid')
   process.env.FAKE_PI_PIDFILE = pidFile
   try {
     const client = new PiRpcClient({ piPath: launcher, cwd: '.' })
@@ -264,4 +264,90 @@ test('shutdown reaches pi behind a wrapper that swallows the end of stdin as wel
   // is how a container run with a tty behaves: only a signal to the whole
   // process group reaches it.
   await assertTeardownReachesPi(WRAPPING_PI_NOEOF)
+})
+
+test('starts pi through a given launch instead of piPath, with the variables it adds to the environment', async () => {
+  process.env.FAKE_PI_ENV_PROBE = 'FAKE_LAUNCH_PROBE'
+  try {
+    const mark = fakePi.mark()
+    const client = new PiRpcClient({
+      cwd: '.',
+      launch: {
+        command: process.execPath,
+        args: [FAKE_PI, '--mode', 'rpc', '--no-session', '--no-context-files'],
+        env: { FAKE_LAUNCH_PROBE: 'from-the-launch' },
+      },
+    })
+    const settled = nextEvent(client, 'agent_settled')
+    assert.equal(await client.prompt('hello'), 'started')
+    await within(settled, 5000)
+    await client.shutdown()
+
+    assert.deepEqual(fakePi.since(mark), [
+      'args --mode rpc --no-session --no-context-files',
+      'env from-the-launch',
+      'recv prompt ',
+    ])
+  } finally {
+    delete process.env.FAKE_PI_ENV_PROBE
+  }
+})
+
+/**
+ * Start the fake pi as the fake runtime's "container": in a process group of
+ * its own, wedged, outliving the end of its stdin and SIGTERM — the way a
+ * container outlives the runtime whose death a SIGKILL is.
+ */
+async function startContainer(launch: Partial<PiLaunch>): Promise<{ client: PiRpcClient; pid: number; pidFile: string }> {
+  const pidFile = join(tempDir('dsh-pi-agent-container-'), 'pid')
+  process.env.FAKE_RUNTIME_DETACHED = '1'
+  process.env.FAKE_PI_PIDFILE = pidFile
+  const client = new PiRpcClient({
+    cwd: '.',
+    launch: { command: FAKE_RUNTIME, args: ['run', '--rm', '-i', 'fake-image', '--mode', 'rpc', '--no-session'], ...launch },
+  })
+  const started = nextEvent(client, 'agent_start')
+  assert.equal(await client.prompt('[[wedged]]'), 'started')
+  await within(started, 5000)
+  const pid = Number(readFileSync(pidFile, 'utf8'))
+  assert.equal(alive(pid), true)
+  return { client, pid, pidFile }
+}
+
+/** Stop whatever the last `startContainer` left, so a failed assertion cannot hang this process. */
+async function stopContainer(pidFile: string): Promise<void> {
+  delete process.env.FAKE_RUNTIME_DETACHED
+  delete process.env.FAKE_PI_PIDFILE
+  try {
+    process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL')
+  } catch {
+    // already gone
+  }
+  rmSync(pidFile, { force: true })
+}
+
+test('a SIGKILL stops the runtime but not what it started', { skip: process.platform === 'win32' }, async () => {
+  const { client, pid, pidFile } = await startContainer({})
+  try {
+    await within(client.shutdown(200), 8000)
+    assert.equal(client.running, false)
+    // The container goes on running: nobody removed it.
+    await new Promise(resolve => setTimeout(resolve, 300))
+    assert.equal(alive(pid), true)
+  } finally {
+    await stopContainer(pidFile)
+  }
+})
+
+test('after the SIGKILL, hands what is left to the launch to remove', { skip: process.platform === 'win32' }, async () => {
+  const { client, pid, pidFile } = await startContainer({ afterKill: async () => { await removeContainer(FAKE_RUNTIME, 'dsh-pi-test') } })
+  try {
+    await within(client.shutdown(200), 8000)
+    assert.equal(client.running, false)
+    // Gone because the launch removed it — and only then.
+    await until(() => !alive(pid), 2000)
+    assert.equal(alive(pid), false)
+  } finally {
+    await stopContainer(pidFile)
+  }
 })

@@ -20,6 +20,11 @@
  * - fail fast where waiting is pointless: a command pi never answers, a task
  *   pi hands to one of its extension commands instead of running it.
  *
+ * The child may also be a container the plugin starts itself (`container`):
+ * then the image is the deployment's whole setup, and a `profiles` entry is a
+ * named set of model and container settings the model picks per call with
+ * `agent_preset`.
+ *
  * The child is a bare `pi` process: it loads its own system prompt, its four
  * tools, and the workspace's context files (`AGENTS.md`/`CLAUDE.md`). Nothing
  * from the parent conversation, persona, or tool surface crosses the process
@@ -59,19 +64,50 @@ import type {
 import { DEFAULT_RESPONSE_TIMEOUT_MS, PiRpcClient } from './rpc-client.ts'
 import { PiTranscriptMirror } from './mirror.ts'
 import { parseStructured, structuredInstruction } from './structured.ts'
+import {
+  containerLaunch,
+  removeContainer,
+  resolveRuntime,
+  validateContainerSettings,
+  type ContainerConfig,
+  type ContainerOverrides,
+} from './container.ts'
 
 export const name = 'subagent-pi'
 
 export const inject = ['subagents', 'sessions', 'sessionData']
 
+/**
+ * A named set of model and container settings the model picks per call with
+ * `agent_preset` — the one argument the delegation tool lets through to a
+ * provider, listed by the deployment (`allowedAgentPresets` on the tool).
+ */
+export interface Profile {
+  /**
+   * Pi model route (`provider/model`) for runs on this profile. Wins over the
+   * provider's `model`, loses to a model the delegating call names itself.
+   */
+  model?: string
+  /** Pi thinking level for runs on this profile; wins over `thinkingLevel`, loses to a reasoning effort the call names. */
+  thinkingLevel?: string
+  /**
+   * What the profile changes of the `container` settings: lists are added to
+   * theirs, anything else replaces it. The image and the mounts a task runs
+   * with are decided here — chosen by the model, all of them the deployment's own.
+   */
+  container?: ContainerOverrides
+}
+
 /** Config: how to spawn and drive the child pi process. */
 export interface Config {
   /** Provider name on `ctx.subagents` (default `pi`). Must be unique per mounted instance. */
   providerName?: string
-  /** Pi executable (default `pi`, resolved from PATH; or an absolute path). */
+  /** Pi executable (default `pi`, resolved from PATH; or an absolute path). Left alone when `container` is configured. */
   piPath?: string
   /** Pi model route (`provider/model`). Omit for pi's configured default. */
   model?: string
+  /** Pi thinking level for every run (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Omit for pi's own default. */
+  thinkingLevel?: string
   /** Working-directory override; omit to inherit the delegating parent session's cwd. */
   cwd?: string
   /** Extra arguments passed to every pi invocation (e.g. `['--no-context-files']`). */
@@ -82,18 +118,88 @@ export interface Config {
   commandTimeoutMs?: number
   /** Mirror the run into a real DSH session so the transcript is inspectable (default true). */
   mirrorSession?: boolean
+  /** Run pi in a container the plugin starts, instead of spawning `piPath`. */
+  container?: ContainerConfig
+  /** Profiles the model may pick per call; see `Profile`. Enables the provider's `agentPreset` capability. */
+  profiles?: Record<string, Profile>
 }
+
+const stringList = z.array(z.string())
+/** The container settings as config; `image` is checked in code, so that the same schema serves a profile's overrides. */
+const containerSettings = () => z.object({
+  image: z.string(),
+  command: stringList,
+  agentDir: z.union([z.string(), z.const(false)]),
+  network: z.string(),
+  memory: z.string(),
+  shmSize: z.string(),
+  cpus: z.number(),
+  pull: z.string(),
+  mounts: stringList,
+  env: z.dict(z.string()),
+  envFile: stringList,
+  passEnv: stringList,
+  extraArgs: stringList,
+})
+// `.default(undefined)`: an omitted section stays omitted instead of being materialized as an empty one.
+const optional = (schema: z<any, any, any>): z<any, any, any> => schema.default(undefined as never) as z<any, any, any>
 
 export const Config = z.object({
   providerName: z.string(),
   piPath: z.string(),
   model: z.string(),
+  thinkingLevel: z.string(),
   cwd: z.string(),
-  args: z.array(z.string()),
+  args: stringList,
   timeoutMs: z.number(),
   commandTimeoutMs: z.number(),
   mirrorSession: z.boolean(),
+  container: optional(containerSettings().set('runtime', z.string())),
+  profiles: optional(z.dict(z.object({
+    model: z.string(),
+    thinkingLevel: z.string(),
+    container: optional(containerSettings()),
+  }))),
 }) as unknown as z<Config>
+
+/** Pi's thinking levels, least to most. */
+export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+export type PiThinkingLevel = typeof THINKING_LEVELS[number]
+
+const isThinkingLevel = (value: string): value is PiThinkingLevel => (THINKING_LEVELS as readonly string[]).includes(value)
+
+/** The pi thinking level a DSH reasoning effort id names, where it names one: DSH's `none` is pi's `off`. */
+export function thinkingLevelOf(effort: string | undefined): PiThinkingLevel | undefined {
+  if (effort === 'none') return 'off'
+  return isThinkingLevel(effort ?? '') ? effort as PiThinkingLevel : undefined
+}
+
+function assertThinkingLevel(value: string, where: string): void {
+  if (!isThinkingLevel(value)) {
+    throw new Error(`subagent-pi: ${where} is "${value}", which is not a pi thinking level (one of ${THINKING_LEVELS.join(', ')})`)
+  }
+}
+
+/** A `provider/model` route: both halves non-empty. */
+const isModelRoute = (value: string): boolean => {
+  const slash = value.indexOf('/')
+  return slash > 0 && slash < value.length - 1
+}
+
+/** Fail the plugin's load on a profile no run could use as meant. */
+function validateProfile(id: string, profile: Profile, containerConfigured: boolean): void {
+  if (id.trim() === '') throw new Error('subagent-pi: profiles has an empty id')
+  if (profile.model !== undefined && !isModelRoute(profile.model)) {
+    throw new Error(`subagent-pi: profiles.${id}.model is "${profile.model}", which is not a provider/model route`)
+  }
+  if (profile.thinkingLevel !== undefined) assertThinkingLevel(profile.thinkingLevel, `profiles.${id}.thinkingLevel`)
+  if (profile.container !== undefined && profile.container !== null) {
+    if (!containerConfigured) {
+      throw new Error(`subagent-pi: profiles.${id}.container is set, but container is not configured`)
+    }
+    validateContainerSettings(profile.container, `profiles.${id}.container`, false)
+  }
+}
 
 /** Flatten the request prompt blocks into the single text task for `pi`. */
 function promptText(prompt: readonly ContentBlock[]): string {
@@ -166,7 +272,8 @@ const AGENT_END_GRACE_MS = 2000
 
 class PiSubagentProvider implements SubagentProvider {
   // agentOptions: route the child via `set_model` on the RPC child.
-  readonly capabilities: SubagentCapabilities = { outputSchema: true, depthLimit: false, agentOptions: true, agentPreset: false }
+  // agentPreset: a profile the delegating call names is honoured.
+  readonly capabilities: SubagentCapabilities
   // The child is a fresh pi process: no parent conversation crosses the boundary.
   readonly inheritsParentContext = false
 
@@ -174,7 +281,57 @@ class PiSubagentProvider implements SubagentProvider {
     readonly name: string,
     private readonly ctx: Context,
     private readonly config: Required<Pick<Config, 'piPath' | 'timeoutMs' | 'commandTimeoutMs'>> & Config,
-  ) {}
+  ) {
+    this.capabilities = {
+      outputSchema: true,
+      depthLimit: false,
+      agentOptions: true,
+      // Only where profiles are configured: the seam admits an `agentPreset`
+      // request for a provider that declares the capability, and nothing else.
+      agentPreset: Object.keys(config.profiles ?? {}).length > 0,
+    }
+  }
+
+  /** The profile the call named. The seam already checked that this provider takes one; which ids exist is this provider's to say. */
+  private profileFor(id: string | undefined): Profile | undefined {
+    if (id === undefined) return undefined
+    const profiles = this.config.profiles
+    const profile = profiles !== undefined && Object.hasOwn(profiles, id) ? profiles[id] : undefined
+    if (profile === undefined) throw new Error(`subagent-pi: unknown profile "${id}"`)
+    return profile
+  }
+
+  /**
+   * The thinking level for a run: the reasoning effort the delegating call
+   * names, else the profile's level, else the provider's.
+   */
+  private thinkingLevelFor(effort: string | undefined, profile: Profile | undefined): PiThinkingLevel | undefined {
+    if (effort !== undefined && effort !== '') {
+      const level = thinkingLevelOf(effort)
+      if (level === undefined) {
+        this.ctx.logger.warn(`subagent-pi "${this.name}": reasoning effort "${effort}" names no pi thinking level; the configured one applies`)
+      } else {
+        return level
+      }
+    }
+    // Both are validated at load: each is a pi level or absent.
+    return (profile?.thinkingLevel ?? this.config.thinkingLevel) as PiThinkingLevel | undefined
+  }
+
+  /**
+   * Report a thinking level pi did not apply. `set_thinking_level` is answered
+   * with success whatever becomes of the level: a model defined without
+   * `reasoning` has `off` only, and every level asked for ends there, without
+   * a word. What pi settled on is read back once; `off` itself is never
+   * clamped, so it is not. A probe that goes wrong is not a run's to fail.
+   */
+  private async reportClampedLevel(client: PiRpcClient, asked: PiThinkingLevel, route: { provider: string; model: string } | undefined): Promise<void> {
+    const state = await client.send<{ thinkingLevel?: unknown }>({ type: 'get_state' }).catch(() => undefined)
+    const set = state?.success === true ? state.data?.thinkingLevel : undefined
+    if (typeof set !== 'string' || set === asked) return
+    const model = route === undefined ? 'the model pi selected' : `${route.provider}/${route.model}`
+    this.ctx.logger.warn(`subagent-pi "${this.name}": thinking level "${asked}" was asked for, but pi set "${set}" for ${model}: the model has no level "${asked}" of its own — pi gives a model defined with reasoning off "off" only`)
+  }
 
   async start(request: ResolvedSubagentStartRequest): Promise<SubagentRun> {
     const task = promptText(request.prompt)
@@ -185,6 +342,9 @@ class PiSubagentProvider implements SubagentProvider {
     }
 
     const cwd = resolveCwd(this.config.cwd, request)
+    // The profile the call named, if any: it decides the run's model settings
+    // and, in container mode, the container it runs in.
+    const profile = this.profileFor(request.agentPreset)
     // Mirror the run into a real DSH session so it can be opened like an
     // in-process child's transcript. The run id is the mirror's session id, so
     // the catalog entry deep-links to the transcript. Failure degrades to a
@@ -199,6 +359,24 @@ class PiSubagentProvider implements SubagentProvider {
       })
     const id = mirror?.id ?? SessionId(`pi-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`)
     mirror?.start(task)
+    // The subagent panel reads the parent's catalog, not the child's
+    // descriptor: a mirrored run enters it as an external row whose child
+    // is the mirrored Session, so the panel can open and follow it (the UI
+    // reads external + a live Session row as a mirrored run). Without this
+    // row the run is invisible in the panel no matter how well it mirrors.
+    // The subagent package keeps its catalog helper internal, so the row is
+    // appended here with the same shape its manager appends for an external
+    // provider; the Session validates it against the catalog event schema.
+    if (mirror !== undefined) {
+      request.parent.session.append('subagent/catalog', {
+        version: 3,
+        childId: mirror.id,
+        childCreatedAt: Date.now(),
+        mode: 'external',
+        label: request.label ?? task.slice(0, 80),
+        name: String(mirror.id),
+      })
+    }
 
     // Provider-owned cancellation: dispose() and the request's abort signal
     // both funnel into one controller, so the run settles as 'aborted' either way.
@@ -221,7 +399,7 @@ class PiSubagentProvider implements SubagentProvider {
       let outcome: 'completed' | 'aborted' | 'error' = 'error'
       let diagnostic: string | undefined
       try {
-        const output = await this.runRpc(prompt, cwd, controller.signal, request.agentOptions, (text) => { partial = text }, mirror)
+        const output = await this.runRpc(prompt, cwd, id, controller.signal, request.agentOptions, profile, (text) => { partial = text }, mirror)
         if (controller.signal.aborted) {
           outcome = 'aborted'
           return { output: toOutput(output), stopReason: 'aborted' }
@@ -275,22 +453,49 @@ class PiSubagentProvider implements SubagentProvider {
   private async runRpc(
     task: string,
     cwd: string,
+    id: string,
     signal: AbortSignal,
-    agentOptions: { provider?: string; model?: string } | undefined,
+    agentOptions: { provider?: string; model?: string; reasoningEffort?: string } | undefined,
+    profile: Profile | undefined,
     onText: (text: string) => void,
     mirror: PiTranscriptMirror | undefined,
   ): Promise<string> {
     if (signal.aborted) return ''
 
-    const client = new PiRpcClient({
-      piPath: this.config.piPath,
-      cwd,
-      ...this.config.args === undefined ? {} : { extraArgs: this.config.args },
-      responseTimeoutMs: this.config.commandTimeoutMs,
-      // The child's stderr and exit line are the only evidence of a startup
-      // failure (a bad piPath, a wrapper that cannot start); keep them.
-      report: (line) => { this.ctx.logger.info(`subagent-pi "${this.name}": ${line}`) },
-    })
+    // In container mode the runtime is what gets spawned, pi running in what it starts.
+    const extraArgs = this.config.args === undefined ? {} : { args: this.config.args }
+    const launch = this.config.container === undefined
+      ? undefined
+      : await containerLaunch(this.config.container, profile?.container, cwd, { id, provider: this.name, ...extraArgs })
+    // The launch may have taken a moment (a probe of the image); the run may have been given up meanwhile.
+    if (signal.aborted) return ''
+    const report = (line: string): void => { this.ctx.logger.info(`subagent-pi "${this.name}": ${line}`) }
+    if (launch !== undefined) report(`[pi:container] ${launch.summary}`)
+    // The child's stderr and exit line are the only evidence of a startup
+    // failure (a bad piPath, a wrapper or container that cannot start); keep them.
+    const client = launch === undefined
+      ? new PiRpcClient({
+        piPath: this.config.piPath,
+        cwd,
+        ...this.config.args === undefined ? {} : { extraArgs: this.config.args },
+        responseTimeoutMs: this.config.commandTimeoutMs,
+        report,
+      })
+      : new PiRpcClient({
+        launch: {
+          command: launch.runtime,
+          args: launch.args,
+          env: launch.env,
+          // The runtime's own process dies with the SIGKILL; the container it started does not.
+          afterKill: async () => {
+            const left = await removeContainer(launch.runtime, launch.name)
+            if (left !== undefined) this.ctx.logger.warn(`subagent-pi "${this.name}": container ${launch.name} may still be running: ${left}`)
+          },
+        },
+        cwd,
+        responseTimeoutMs: this.config.commandTimeoutMs,
+        report,
+      })
     let latest = ''
     // Pi ends a failed attempt like a finished one (`turn_end`, `agent_end`);
     // the outcome only shows on the last assistant message. The last one
@@ -357,11 +562,22 @@ class PiSubagentProvider implements SubagentProvider {
     signal.addEventListener('abort', onAbort, { once: true })
 
     try {
-      const route = modelRoute(agentOptions, this.config.model)
+      // A model the profile names stands in for the provider's own route.
+      const route = modelRoute(agentOptions, profile?.model ?? this.config.model)
       if (route !== undefined) {
         const response = await client.send({ type: 'set_model', provider: route.provider, modelId: route.model })
         if (!response.success) {
           this.ctx.logger.warn(`subagent-pi "${this.name}": set_model ${route.provider}/${route.model} failed: ${response.error ?? 'unknown error'}`)
+        }
+      }
+      const thinkingLevel = this.thinkingLevelFor(agentOptions?.reasoningEffort, profile)
+      if (thinkingLevel !== undefined) {
+        // After the model: pi clamps the level to what the selected model supports.
+        const response = await client.send({ type: 'set_thinking_level', level: thinkingLevel })
+        if (!response.success) {
+          this.ctx.logger.warn(`subagent-pi "${this.name}": set_thinking_level ${thinkingLevel} failed: ${response.error ?? 'unknown error'}`)
+        } else if (thinkingLevel !== 'off') {
+          await this.reportClampedLevel(client, thinkingLevel, route)
         }
       }
       // An abort that landed during set_model found no run to stop yet.
@@ -378,6 +594,10 @@ class PiSubagentProvider implements SubagentProvider {
         await settled
       } catch (error: unknown) {
         if (timedOut) throw new Error(`subagent-pi: timed out after ${this.config.timeoutMs}ms`)
+        if (launch !== undefined && error instanceof Error && error.message.startsWith('pi process exited')) {
+          // The runtime speaks for a container that never came up; its stderr is in the host log.
+          throw new Error(`subagent-pi: container exited before pi answered ${error.message.slice('pi process exited '.length)}; its stderr is in the host log`)
+        }
         throw error
       }
       if (timedOut) {
@@ -410,8 +630,20 @@ export function apply(ctx: Context, config: Config): void {
   if (!Number.isFinite(commandTimeoutMs) || commandTimeoutMs <= 0) {
     throw new Error('subagent-pi: commandTimeoutMs must be a positive finite number')
   }
+  // An empty YAML section arrives as null: the same as none.
+  const container = config.container ?? undefined
+  const profiles = config.profiles ?? undefined
+  if (config.thinkingLevel !== undefined) assertThinkingLevel(config.thinkingLevel, 'thinkingLevel')
+  if (container !== undefined) {
+    validateContainerSettings(container, 'container', true)
+    // At load, not at the first run: a host with no runtime is a deployment mistake.
+    resolveRuntime(container.runtime)
+  }
+  for (const [id, profile] of Object.entries(profiles ?? {})) validateProfile(id, profile, container !== undefined)
   const provider = new PiSubagentProvider(providerName, ctx, {
     ...config,
+    container,
+    profiles,
     piPath: config.piPath === undefined || config.piPath === '' ? 'pi' : config.piPath,
     timeoutMs,
     commandTimeoutMs,

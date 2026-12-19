@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, test } from 'node:test'
-import type { SubagentResult } from '@deepseek-ai/dsh-subagent'
+import type { ResolvedSubagentStartRequest, SubagentResult } from '@deepseek-ai/dsh-subagent'
 import type { Config } from '../src/subagent.ts'
-import { FAKE_PI, fakePi, freshSignal, mirrorServices, mount, request, startRun, textOf, within } from './helpers.ts'
+import { CHILD_CWD, FAKE_PI, FAKE_RUNTIME, type Host, fakePi, freshSignal, mirrorServices, mount, request, runtimeRun, startRun, tempDir, textOf, within } from './helpers.ts'
 
 const base: Config = { providerName: 'pi', piPath: FAKE_PI, mirrorSession: false, timeoutMs: 20000 }
 
@@ -266,13 +269,333 @@ describe('transcript mirror', () => {
   test('with mirrorSession the run id is the id of the mirrored child session', async () => {
     const mirror = mirrorServices()
     const host = mount({ ...base, mirrorSession: true }, mirror.services)
-    const started = await startRun(host.provider, request(freshSignal(), '[[reply]]mirrored[[/reply]]'))
+    const req = request(freshSignal(), '[[reply]]mirrored[[/reply]]') as unknown as ResolvedSubagentStartRequest & {
+      __catalogRows: { version: number; childId: string; childCreatedAt: number; mode: string; label: string; name: string }[]
+    }
+    const started = await startRun(host.provider, req)
     const result = await within(started.result, 15000)
 
     assert.equal(result.stopReason, 'completed')
     assert.deepEqual(mirror.created, [String(started.id)])
+    // The panel reads the parent's catalog: the mirrored run enters it as an
+    // external row whose child is the mirrored session.
+    assert.deepEqual(req.__catalogRows.map(({ childCreatedAt: _createdAt, ...row }) => row), [{
+      version: 3,
+      childId: started.id,
+      mode: 'external',
+      label: 'test run',
+      name: String(started.id),
+    }])
+    assert.ok(req.__catalogRows.every((row) => Number.isFinite(row.childCreatedAt)))
     assert.ok(mirror.appended.some((event) => event.type === 'assistant/message'))
     assert.equal(mirror.appended.at(-1)?.type, 'turn/end')
     assert.deepEqual(mirror.state, { announced: true, detached: true, flushed: true, closed: true })
+  })
+})
+
+/** Container mode on the fake runtime; nothing of the host's pi credentials is mounted unless a test asks. */
+const container: Config = {
+  providerName: 'pi',
+  mirrorSession: false,
+  timeoutMs: 20000,
+  container: { image: 'fake-image', runtime: FAKE_RUNTIME, agentDir: false },
+}
+
+/** Resolves once `condition` holds; rejects if it does not within `ms`. */
+async function until(condition: () => boolean, ms: number): Promise<void> {
+  const started = Date.now()
+  while (!condition()) {
+    if (Date.now() - started > ms) throw new Error(`condition did not hold within ${ms}ms`)
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+}
+
+const alive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+describe('container mode', () => {
+  test('starts pi through the runtime, with the working directory mounted at its own path', async () => {
+    const host = mount(container)
+    const mark = fakePi.mark()
+    const started = await startRun(host.provider, request(freshSignal(), '[[reply]]in a container[[/reply]]'))
+    const result = await within(started.result, 15000)
+    const lines = fakePi.since(mark)
+
+    assert.equal(result.stopReason, 'completed')
+    assert.equal(textOf(result), 'in a container')
+    const run = runtimeRun(lines)
+    assert.equal(run.image, 'fake-image')
+    assert.deepEqual(run.command, ['--mode', 'rpc', '--no-session'])
+    assert.deepEqual(run.options.slice(0, 4), ['--rm', '-i', '--pull', 'never'])
+    assert.ok(run.options.includes(`${CHILD_CWD}:${CHILD_CWD}`), lines.join('\n'))
+    assert.deepEqual(run.options.slice(-2), ['-w', CHILD_CWD])
+    // The whole command line is in the host log before anything is asked of pi.
+    assert.ok(
+      host.log.some(line => line.startsWith('info subagent-pi "pi": [pi:container] ') && line.includes(`${FAKE_RUNTIME} run --rm -i --pull never --name dsh-pi-`)),
+      host.log.join('\n'),
+    )
+  })
+
+  test('an image that is not stored fails the run before anything is started', async () => {
+    process.env.FAKE_RUNTIME_IMAGE_MISSING = '1'
+    try {
+      const mark = fakePi.mark()
+      const result = await run(container, freshSignal())
+      assert.equal(result.stopReason, 'error')
+      assert.equal(result.diagnostic, 'subagent-pi: container.image "fake-image" cannot be used: Error: No such image: fake-image')
+      assert.deepEqual(fakePi.since(mark), ['runtime image inspect fake-image'])
+    } finally {
+      delete process.env.FAKE_RUNTIME_IMAGE_MISSING
+    }
+  })
+
+  test('a container that cannot start fails the run, and the runtime’s stderr reaches the host log', async () => {
+    process.env.FAKE_RUNTIME_EXIT = '125'
+    try {
+      const host = mount(container)
+      const started = await startRun(host.provider, request(freshSignal()))
+      const result = await within(started.result, 15000)
+      assert.equal(result.stopReason, 'error')
+      assert.equal(result.diagnostic, 'subagent-pi: container exited before pi answered (code=125 signal=null); its stderr is in the host log')
+      assert.ok(host.log.includes('info subagent-pi "pi": [pi:stderr] Error: fake runtime could not start the container'), host.log.join('\n'))
+    } finally {
+      delete process.env.FAKE_RUNTIME_EXIT
+    }
+  })
+
+  test('a working directory that is not on the host fails the run before anything is started', async () => {
+    const missing = join(tmpdir(), 'dsh-pi-agent-no-such-directory')
+    const mark = fakePi.mark()
+    const result = await run({ ...container, cwd: missing }, freshSignal())
+    assert.equal(result.stopReason, 'error')
+    assert.equal(result.diagnostic, `subagent-pi: cwd "${missing}" is not a directory on the host`)
+    assert.deepEqual(fakePi.since(mark), [])
+  })
+
+  test('a wedged container is removed once the teardown reaches SIGKILL', { skip: process.platform === 'win32' }, async () => {
+    const pidFile = join(tempDir('dsh-pi-agent-wedged-'), 'pid')
+    process.env.FAKE_RUNTIME_DETACHED = '1'
+    process.env.FAKE_PI_PIDFILE = pidFile
+    try {
+      const mark = fakePi.mark()
+      const host = mount({ ...container, timeoutMs: 300 })
+      const started = await startRun(host.provider, request(freshSignal(), '[[wedged]]'))
+      // The pid is read while the run is still going: removing the container removes the file with it.
+      await until(() => existsSync(pidFile), 5000)
+      const pid = Number(readFileSync(pidFile, 'utf8'))
+      const result = await within(started.result, 15000)
+
+      assert.equal(result.stopReason, 'error')
+      assert.equal(result.diagnostic, 'subagent-pi: timed out after 300ms')
+      // `abort` and then the whole escalation were tried on it; the container goes because the launch removes it.
+      const lines = fakePi.since(mark)
+      assert.ok(lines.includes('recv abort'), lines.join('\n'))
+      assert.ok(lines.some(line => /^runtime rm -f dsh-pi-[0-9a-f]{12}$/.test(line)), lines.join('\n'))
+      // Killed, and then gone — it is a zombie until whichever process inherited it reaps it.
+      await until(() => !alive(pid), 2000)
+      assert.ok(!host.log.some(line => line.includes('may still be running')), host.log.join('\n'))
+    } finally {
+      delete process.env.FAKE_RUNTIME_DETACHED
+      delete process.env.FAKE_PI_PIDFILE
+      try {
+        process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL')
+      } catch {
+        // already gone
+      }
+      rmSync(pidFile, { force: true })
+    }
+  })
+})
+
+describe('profiles', () => {
+  test('are the model’s to pick only where profiles are configured', () => {
+    assert.equal(mount(container).provider.capabilities.agentPreset, false)
+    assert.equal(mount({ ...container, profiles: {} }).provider.capabilities.agentPreset, false)
+    assert.equal(mount({ ...container, profiles: { tools: {} } }).provider.capabilities.agentPreset, true)
+  })
+
+  test('runs the profile the call names: its image, its added mounts', async () => {
+    const extra = mkdtempSync(join(tmpdir(), 'dsh-pi-agent-extra-'))
+    // The fake runtime finds the image on its command line by name.
+    process.env.FAKE_RUNTIME_IMAGE = 'fake-image-tools'
+    try {
+      const host = mount({
+        ...container,
+        profiles: { tools: { container: { image: 'fake-image-tools', mounts: [`${extra}:/data:ro`] } } },
+      })
+      const mark = fakePi.mark()
+      const started = await startRun(host.provider, request(freshSignal(), '[[reply]]with tools[[/reply]]', { agentPreset: 'tools' }))
+      const result = await within(started.result, 15000)
+
+      assert.equal(textOf(result), 'with tools')
+      const run = runtimeRun(fakePi.since(mark))
+      assert.equal(run.image, 'fake-image-tools')
+      assert.ok(run.options.includes(`${extra}:/data:ro`))
+      assert.ok(run.options.includes(`${CHILD_CWD}:${CHILD_CWD}`), 'the working directory is still mounted')
+    } finally {
+      delete process.env.FAKE_RUNTIME_IMAGE
+      rmSync(extra, { recursive: true, force: true })
+    }
+  })
+
+  test('a call naming no profile runs on the base settings', async () => {
+    const host = mount({ ...container, profiles: { tools: { container: { image: 'fake-image-tools' } } } })
+    const mark = fakePi.mark()
+    const result = await (async () => {
+      const started = await startRun(host.provider, request(freshSignal()))
+      return within(started.result, 15000)
+    })()
+    assert.equal(result.stopReason, 'completed')
+    assert.equal(runtimeRun(fakePi.since(mark)).image, 'fake-image')
+  })
+
+  test('a start naming a profile that does not exist is refused', async () => {
+    const host = mount({ ...container, profiles: { tools: {} } })
+    await assert.rejects(
+      startRun(host.provider, request(freshSignal(), 'do the task', { agentPreset: 'nope' })),
+      /subagent-pi: unknown profile "nope"/,
+    )
+    // Not one that only looks like a key of the object.
+    await assert.rejects(
+      startRun(host.provider, request(freshSignal(), 'do the task', { agentPreset: 'constructor' })),
+      /subagent-pi: unknown profile "constructor"/,
+    )
+  })
+})
+
+describe('model parameters', () => {
+  /** What the fake pi gets for one run on `route` at `level`: the model, the level, its readback, the prompt. */
+  const commandsFor = (route: string, level: string): string[] => [
+    `recv set_model ${route}`,
+    `recv set_thinking_level ${level}`,
+    // Read back, unless the level was `off`: no model clamps that.
+    ...(level === 'off' ? [] : ['recv get_state']),
+    'recv prompt ',
+  ]
+
+  test("applies the profile's model and thinking level before the prompt", async () => {
+    const host = mount({ ...base, profiles: { deep: { model: 'fake/qwen-max', thinkingLevel: 'high' } } })
+    const mark = fakePi.mark()
+    const started = await startRun(host.provider, request(freshSignal(), 'do the task', { agentPreset: 'deep' }))
+    await within(started.result, 15000)
+    assert.deepEqual(fakePi.since(mark), ['args --mode rpc --no-session', ...commandsFor('fake/qwen-max', 'high')])
+    assert.ok(!host.log.some(line => line.includes('thinking level')), host.log.join('\n'))
+  })
+
+  test('a model the call names itself wins over the profile’s, and so does its reasoning effort', async () => {
+    const host = mount({ ...base, model: 'fake/configured', profiles: { deep: { model: 'fake/profile', thinkingLevel: 'high' } } })
+    const mark = fakePi.mark()
+    const started = await startRun(host.provider, request(freshSignal(), 'do the task', {
+      agentPreset: 'deep',
+      agentOptions: { provider: 'fake', model: 'chosen', reasoningEffort: 'minimal' },
+    }))
+    await within(started.result, 15000)
+    assert.deepEqual(fakePi.since(mark).slice(1), commandsFor('fake/chosen', 'minimal'))
+  })
+
+  test('maps reasoning efforts to pi thinking levels', async () => {
+    for (const [effort, level] of [['none', 'off'], ['low', 'low'], ['xhigh', 'xhigh'], ['max', 'max']] as const) {
+      const mark = fakePi.mark()
+      await run(base, freshSignal(), 'do the task', { agentOptions: { provider: 'fake', model: 'm', reasoningEffort: effort } })
+      assert.deepEqual(fakePi.since(mark).slice(1), commandsFor('fake/m', level), effort)
+    }
+  })
+
+  test('a reasoning effort pi has no level for is reported, and the next one in line applies', async () => {
+    const host = mount({ ...base, thinkingLevel: 'medium' })
+    const mark = fakePi.mark()
+    const started = await startRun(host.provider, request(freshSignal(), 'do the task', {
+      agentOptions: { provider: 'fake', model: 'm', reasoningEffort: 'ultra' },
+    }))
+    await within(started.result, 15000)
+    assert.deepEqual(fakePi.since(mark).slice(1), commandsFor('fake/m', 'medium'))
+    assert.ok(host.log.some(line => line.includes('reasoning effort "ultra" names no pi thinking level')), host.log.join('\n'))
+  })
+
+  test('a configured thinking level applies to every run, after the model', async () => {
+    const mark = fakePi.mark()
+    await run({ ...base, thinkingLevel: 'low', model: 'fake/model' }, freshSignal())
+    assert.deepEqual(fakePi.since(mark).slice(1), commandsFor('fake/model', 'low'))
+  })
+
+  test('no thinking level is sent where none is named', async () => {
+    const mark = fakePi.mark()
+    await run(base, freshSignal(), 'do the task', { agentOptions: { provider: 'fake', model: 'm' } })
+    assert.deepEqual(fakePi.since(mark).slice(1), ['recv set_model fake/m', 'recv prompt '])
+  })
+
+  /** Run once on a provider of its own and settle its result, with the host log to read. */
+  const runOn = async (config: Config): Promise<{ host: Host; result: SubagentResult }> => {
+    const host = mount(config)
+    const started = await startRun(host.provider, request(freshSignal()))
+    return { host, result: await within(started.result, 15000) }
+  }
+
+  test('a level pi clamps away for the model is reported: pi answers success to a level it does not apply', async () => {
+    // A model defined with reasoning off has `off` only; pi sets that, and says nothing.
+    process.env.FAKE_PI_MAX_THINKING = 'off'
+    try {
+      const mark = fakePi.mark()
+      const { host, result } = await runOn({ ...base, model: 'fake/plain', thinkingLevel: 'high' })
+      // The run itself is unaffected.
+      assert.equal(result.stopReason, 'completed')
+      assert.deepEqual(fakePi.since(mark), ['args --mode rpc --no-session', ...commandsFor('fake/plain', 'high')])
+      assert.ok(host.log.some(line => line.includes('thinking level "high" was asked for, but pi set "off" for fake/plain')), host.log.join('\n'))
+    } finally {
+      delete process.env.FAKE_PI_MAX_THINKING
+    }
+  })
+
+  test('a model with levels of its own takes the nearest one it has, which is reported the same way', async () => {
+    process.env.FAKE_PI_MAX_THINKING = 'high'
+    try {
+      const { host, result } = await runOn({ ...base, model: 'fake/small', thinkingLevel: 'xhigh' })
+      assert.equal(result.stopReason, 'completed')
+      assert.ok(host.log.some(line => line.includes('thinking level "xhigh" was asked for, but pi set "high" for fake/small')), host.log.join('\n'))
+    } finally {
+      delete process.env.FAKE_PI_MAX_THINKING
+    }
+  })
+
+  test('`off` is not read back: no model clamps it', async () => {
+    const mark = fakePi.mark()
+    await run({ ...base, thinkingLevel: 'off' }, freshSignal())
+    assert.deepEqual(fakePi.since(mark).slice(1), ['recv set_thinking_level off', 'recv prompt '])
+  })
+})
+
+describe('config validation of the new settings', () => {
+  test('rejects a thinking level that is not one of pi’s', () => {
+    assert.throws(() => mount({ ...base, thinkingLevel: 'very' }), /subagent-pi: thinkingLevel is "very", which is not a pi thinking level/)
+    assert.throws(() => mount({ ...base, profiles: { deep: { thinkingLevel: 'MAX' } } }), /profiles\.deep\.thinkingLevel is "MAX"/)
+  })
+
+  test('rejects a profile whose model is not a provider/model route', () => {
+    assert.throws(() => mount({ ...base, profiles: { fast: { model: 'qwen' } } }), /subagent-pi: profiles\.fast\.model is "qwen", which is not a provider\/model route/)
+  })
+
+  test('rejects container settings in a profile where no container is configured', () => {
+    assert.throws(() => mount({ ...base, profiles: { tools: { container: { image: 'x' } } } }), /profiles\.tools\.container is set, but container is not configured/)
+  })
+
+  test('rejects a profile’s container settings no run could use', () => {
+    assert.throws(
+      () => mount({ ...container, profiles: { tools: { container: { pull: 'if-needed' } } } } as unknown as Config),
+      /subagent-pi: profiles\.tools\.container\.pull must be one of never, missing, always/,
+    )
+    assert.throws(
+      () => mount({ ...container, profiles: { tools: { container: { mounts: ['relative:/data'] } } } }),
+      /profiles\.tools\.container\.mounts\[0\] has a relative host path/,
+    )
+  })
+
+  test('rejects a container config without a usable runtime at load', () => {
+    assert.throws(() => mount({ ...container, container: { image: 'fake-image', runtime: '/nonexistent/podman' } }), /container\.runtime "\/nonexistent\/podman" was not found/)
   })
 })

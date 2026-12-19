@@ -32,6 +32,22 @@
  *         modelSelection: false
  *         maxDepth: 'provider-managed'
  * ```
+ *
+ * Container mode and profiles are opt-in on top of that: `container` starts
+ * an image instead of `piPath`, and a `profiles` entry is a set of model and
+ * container settings the model picks per call with `agent_preset` — listed on
+ * the tool with `allowedAgentPresets`:
+ *
+ * ```yaml
+ *     container:
+ *       image: localhost/pi:1.10.0
+ *       envFile: ['/srv/pi/.env']
+ *     profiles:
+ *       tools:   { container: { image: localhost/pi:extended } }
+ *       offline: { model: provider/model, thinkingLevel: low, container: { network: none } }
+ * ```
+ *
+ * The README has both in full, with the model parameters.
  */
 
 // The provider entry is `./subagent.ts`; expose it both ways so profiles can
