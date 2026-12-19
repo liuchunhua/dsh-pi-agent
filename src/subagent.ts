@@ -12,27 +12,36 @@
  *   call (or this provider's config) names one — `capabilities.agentOptions`;
  * - abort gracefully: `abort` stops the run without killing the process, and
  *   the partial assistant text is returned with `stopReason: 'aborted'`;
- * - escalate shutdown SIGTERM → SIGKILL, so a wedged child cannot leak.
+ * - tell a failed run from a finished one: Pi ends both with `agent_end`, and
+ *   only the final assistant message carries the failure, which settles the
+ *   run as `stopReason: 'error'` with Pi's error in `diagnostic`;
+ * - escalate shutdown SIGTERM → SIGKILL over the child's whole process group,
+ *   so neither a wedged child nor a wrapper script around pi can outlive it;
+ * - fail fast where waiting is pointless: a command pi never answers, a task
+ *   pi hands to one of its extension commands instead of running it.
  *
  * The child is a bare `pi` process: it loads its own system prompt, its four
  * tools, and the workspace's context files (`AGENTS.md`/`CLAUDE.md`). Nothing
  * from the parent conversation, persona, or tool surface crosses the process
  * boundary — `inheritsParentContext: false`, zero prompt collision.
  *
- * Mount alongside the delegation tool and select it by config:
+ * Mount alongside a delegation tool bound to it (the package's bundle patch
+ * adds a second tool, leaving the preset's native `subagent` untouched):
  *
  * ```yaml
- * - id: subagent-pi
- *   name: 'dsh-pi-agent/subagent'
- *   config:
- *     providerName: pi
+ * - insert:
+ *     - id: subagent-pi
+ *       name: 'dsh-pi-agent/subagent'
+ *       config:
+ *         providerName: pi
  *
- * - id: tool-subagent
- *   name: '@deepseek-ai/dsh-tool-subagent'
- *   config:
- *     provider: pi          # pi as the delegation engine
- *     toolName: subagent
- *     maxDepth: 'provider-managed'
+ *     - id: tool-subagent-pi
+ *       name: '@deepseek-ai/dsh-tool-subagent'
+ *       config:
+ *         provider: pi          # pi as the delegation engine
+ *         toolName: subagent_pi
+ *         modelSelection: false
+ *         maxDepth: 'provider-managed'
  * ```
  */
 
@@ -47,7 +56,7 @@ import type {
   SubagentResult,
   SubagentRun,
 } from '@deepseek-ai/dsh-subagent'
-import { PiRpcClient } from './rpc-client.ts'
+import { DEFAULT_RESPONSE_TIMEOUT_MS, PiRpcClient } from './rpc-client.ts'
 import { PiTranscriptMirror } from './mirror.ts'
 import { parseStructured, structuredInstruction } from './structured.ts'
 
@@ -69,6 +78,8 @@ export interface Config {
   args?: string[]
   /** Maximum wall-clock time for one run in ms (default 600000 = 10 minutes). */
   timeoutMs?: number
+  /** How long pi may take to answer one RPC command in ms (default 30000). Raise it for a pi whose extensions are slow to load. */
+  commandTimeoutMs?: number
   /** Mirror the run into a real DSH session so the transcript is inspectable (default true). */
   mirrorSession?: boolean
 }
@@ -80,6 +91,7 @@ export const Config = z.object({
   cwd: z.string(),
   args: z.array(z.string()),
   timeoutMs: z.number(),
+  commandTimeoutMs: z.number(),
   mirrorSession: z.boolean(),
 }) as unknown as z<Config>
 
@@ -141,6 +153,17 @@ function toOutput(text: string): ContentBlock[] {
   return text.length > 0 ? [{ type: 'text', text }] : []
 }
 
+/** Read Pi's error text off a failed assistant message (`stopReason: 'error'`). */
+function readPiError(errorMessage: unknown): string {
+  return typeof errorMessage === 'string' && errorMessage !== '' ? errorMessage : 'pi reported stopReason "error"'
+}
+
+/**
+ * How long an `agent_end` may go without `agent_settled` — or without another
+ * run starting — before it is taken as the end of the prompt.
+ */
+const AGENT_END_GRACE_MS = 2000
+
 class PiSubagentProvider implements SubagentProvider {
   // agentOptions: route the child via `set_model` on the RPC child.
   readonly capabilities: SubagentCapabilities = { outputSchema: true, depthLimit: false, agentOptions: true, agentPreset: false }
@@ -150,7 +173,7 @@ class PiSubagentProvider implements SubagentProvider {
   constructor(
     readonly name: string,
     private readonly ctx: Context,
-    private readonly config: Required<Pick<Config, 'piPath' | 'timeoutMs'>> & Config,
+    private readonly config: Required<Pick<Config, 'piPath' | 'timeoutMs' | 'commandTimeoutMs'>> & Config,
   ) {}
 
   async start(request: ResolvedSubagentStartRequest): Promise<SubagentRun> {
@@ -243,8 +266,11 @@ class PiSubagentProvider implements SubagentProvider {
 
   /**
    * Drive one RPC child: optional model routing, the prompt, and a bounded
-   * wait for the run to settle. Cancellation goes through Pi's `abort` command
-   * first; teardown always escalates SIGTERM → SIGKILL.
+   * wait for the run to settle. A run cancelled before its prompt goes out
+   * never starts one: `abort` ahead of `prompt` finds no run to stop, and the
+   * prompt would run to completion. Once the prompt is out, cancellation goes
+   * through Pi's `abort` command first; teardown always escalates SIGTERM →
+   * SIGKILL.
    */
   private async runRpc(
     task: string,
@@ -254,36 +280,69 @@ class PiSubagentProvider implements SubagentProvider {
     onText: (text: string) => void,
     mirror: PiTranscriptMirror | undefined,
   ): Promise<string> {
+    if (signal.aborted) return ''
+
     const client = new PiRpcClient({
       piPath: this.config.piPath,
       cwd,
       ...this.config.args === undefined ? {} : { extraArgs: this.config.args },
+      responseTimeoutMs: this.config.commandTimeoutMs,
+      // The child's stderr and exit line are the only evidence of a startup
+      // failure (a bad piPath, a wrapper that cannot start); keep them.
+      report: (line) => { this.ctx.logger.info(`subagent-pi "${this.name}": ${line}`) },
     })
     let latest = ''
-    // The `prompt` command response only confirms acceptance; the run settles
-    // on the agent_end/agent_settled events (abort also ends with agent_end).
+    // Pi ends a failed attempt like a finished one (`turn_end`, `agent_end`);
+    // the outcome only shows on the last assistant message. The last one
+    // decides, so an attempt Pi retried does not fail the run.
+    let failure: string | undefined
+    // `prompt()` only reports acceptance; the run settles on `agent_settled`,
+    // with `agent_end` as a timed fallback (see below).
     let settleRun: () => void = () => undefined
     const settled = new Promise<void>((resolve) => { settleRun = resolve })
-    let exitedEarly = false
+    // Which ended the wait: the run settling, or the child going away first.
+    let settledBy: 'run' | 'exit' | undefined
+    const settle = (by: 'run' | 'exit'): void => {
+      settledBy ??= by
+      settleRun()
+    }
+    // `agent_end` only ends one agent run: Pi may follow it with a retry, an
+    // auto-compaction, or a continuation, and only `agent_settled` says the
+    // prompt is over. Settle there; an `agent_end` settles by itself only after
+    // a short grace, so Pi builds without `agent_settled` (< 0.87) still finish
+    // a few seconds late instead of being cut short.
+    let grace: NodeJS.Timeout | undefined
     const off = client.onEvent((event) => {
       mirror?.onPiEvent(event)
-      if (event.type === 'agent_settled' || event.type === 'agent_end') {
-        settleRun()
+      if (event.type === 'agent_settled') {
+        settle('run')
+        return
+      }
+      if (event.type === 'agent_end') {
+        grace = setTimeout(() => { grace = undefined; settle('run') }, AGENT_END_GRACE_MS)
+        return
+      }
+      if (event.type === 'agent_start' || event.type === 'auto_retry_start') {
+        // Another run follows the last `agent_end`.
+        if (grace !== undefined) {
+          clearTimeout(grace)
+          grace = undefined
+        }
         return
       }
       if (event.type !== 'message_end') return
-      const message = event.message as { role?: string; content?: unknown } | undefined
+      const message = event.message as
+        | { role?: string; content?: unknown; stopReason?: unknown; errorMessage?: unknown }
+        | undefined
       if (message?.role !== 'assistant') return
+      failure = message.stopReason === 'error' ? readPiError(message.errorMessage) : undefined
       const text = assistantText(message.content)
       if (text !== '') {
         latest = text
         onText(text)
       }
     })
-    const offExit = client.onExit(() => {
-      exitedEarly = true
-      settleRun()
-    })
+    const offExit = client.onExit(() => { settle('exit') })
 
     let timedOut = false
     let hardStop: NodeJS.Timeout | undefined
@@ -295,8 +354,7 @@ class PiSubagentProvider implements SubagentProvider {
     }, this.config.timeoutMs)
 
     const onAbort = (): void => { void client.abort() }
-    if (signal.aborted) onAbort()
-    else signal.addEventListener('abort', onAbort, { once: true })
+    signal.addEventListener('abort', onAbort, { once: true })
 
     try {
       const route = modelRoute(agentOptions, this.config.model)
@@ -306,23 +364,34 @@ class PiSubagentProvider implements SubagentProvider {
           this.ctx.logger.warn(`subagent-pi "${this.name}": set_model ${route.provider}/${route.model} failed: ${response.error ?? 'unknown error'}`)
         }
       }
+      // An abort that landed during set_model found no run to stop yet.
+      if (signal.aborted) return ''
 
       try {
-        const response = await client.send({ type: 'prompt', message: task })
-        if (!response.success) throw new Error(`pi prompt failed: ${response.error ?? 'unknown error'}`)
+        const disposition = await client.prompt(task)
+        if (disposition !== 'started') {
+          // An extension command or input handler took the task — one that
+          // starts with one of pi's slash commands, say. No run follows, so
+          // nothing would ever settle it.
+          throw new Error(`subagent-pi: pi did not start a run for the task (disposition "${disposition}")`)
+        }
         await settled
       } catch (error: unknown) {
         if (timedOut) throw new Error(`subagent-pi: timed out after ${this.config.timeoutMs}ms`)
         throw error
       }
-      if (timedOut) throw new Error(`subagent-pi: timed out after ${this.config.timeoutMs}ms`)
+      if (timedOut) {
+        throw new Error(`subagent-pi: timed out after ${this.config.timeoutMs}ms${failure === undefined ? '' : ` (pi last reported: ${failure})`}`)
+      }
       if (signal.aborted) return latest
-      if (exitedEarly) throw new Error('subagent-pi: pi process exited before the run settled')
+      if (settledBy === 'exit') throw new Error('subagent-pi: pi process exited before the run settled')
+      if (failure !== undefined) throw new Error(`subagent-pi: pi run failed: ${failure}`)
       if (latest === '') throw new Error('subagent-pi: run finished without an assistant message')
       return latest
     } finally {
       clearTimeout(timer)
       if (hardStop !== undefined) clearTimeout(hardStop)
+      if (grace !== undefined) clearTimeout(grace)
       signal.removeEventListener('abort', onAbort)
       off()
       offExit()
@@ -337,10 +406,15 @@ export function apply(ctx: Context, config: Config): void {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new Error('subagent-pi: timeoutMs must be a positive finite number')
   }
+  const commandTimeoutMs = config.commandTimeoutMs ?? DEFAULT_RESPONSE_TIMEOUT_MS
+  if (!Number.isFinite(commandTimeoutMs) || commandTimeoutMs <= 0) {
+    throw new Error('subagent-pi: commandTimeoutMs must be a positive finite number')
+  }
   const provider = new PiSubagentProvider(providerName, ctx, {
     ...config,
     piPath: config.piPath === undefined || config.piPath === '' ? 'pi' : config.piPath,
     timeoutMs,
+    commandTimeoutMs,
   })
   ctx.subagents.registerProvider(provider)
 }
