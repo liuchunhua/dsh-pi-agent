@@ -359,24 +359,6 @@ class PiSubagentProvider implements SubagentProvider {
       })
     const id = mirror?.id ?? SessionId(`pi-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`)
     mirror?.start(task)
-    // The subagent panel reads the parent's catalog, not the child's
-    // descriptor: a mirrored run enters it as an external row whose child
-    // is the mirrored Session, so the panel can open and follow it (the UI
-    // reads external + a live Session row as a mirrored run). Without this
-    // row the run is invisible in the panel no matter how well it mirrors.
-    // The subagent package keeps its catalog helper internal, so the row is
-    // appended here with the same shape its manager appends for an external
-    // provider; the Session validates it against the catalog event schema.
-    if (mirror !== undefined) {
-      request.parent.session.append('subagent/catalog', {
-        version: 3,
-        childId: mirror.id,
-        childCreatedAt: Date.now(),
-        mode: 'external',
-        label: request.label ?? task.slice(0, 80),
-        name: String(mirror.id),
-      })
-    }
 
     // Provider-owned cancellation: dispose() and the request's abort signal
     // both funnel into one controller, so the run settles as 'aborted' either way.

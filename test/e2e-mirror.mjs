@@ -59,7 +59,6 @@ const result = await run.result
 const text = result.output.map((b) => (b.type === 'text' ? b.text : '')).join('')
 console.log('stopReason:', result.stopReason, '| text:', JSON.stringify(text))
 console.log('run.id:', String(run.id))
-console.log('catalog row appended to parent:', JSON.stringify(catalogRows[0] ?? '(none)'))
 console.log('mirror events:', mirrorEvents.map((e) => e.type).join(', '))
 console.log('--- log ---')
 for (const line of log) console.log(line)
