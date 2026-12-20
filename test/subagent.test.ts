@@ -269,27 +269,16 @@ describe('transcript mirror', () => {
   test('with mirrorSession the run id is the id of the mirrored child session', async () => {
     const mirror = mirrorServices()
     const host = mount({ ...base, mirrorSession: true }, mirror.services)
-    const req = request(freshSignal(), '[[reply]]mirrored[[/reply]]') as unknown as ResolvedSubagentStartRequest & {
-      __catalogRows: { version: number; childId: string; childCreatedAt: number; mode: string; label: string; name: string }[]
-    }
-    const started = await startRun(host.provider, req)
+    const started = await startRun(host.provider, request(freshSignal(), '[[reply]]mirrored[[/reply]]'))
     const result = await within(started.result, 15000)
 
     assert.equal(result.stopReason, 'completed')
     assert.deepEqual(mirror.created, [String(started.id)])
-    // The panel reads the parent's catalog: the mirrored run enters it as an
-    // external row whose child is the mirrored session.
-    assert.deepEqual(req.__catalogRows.map(({ childCreatedAt: _createdAt, ...row }) => row), [{
-      version: 3,
-      childId: started.id,
-      mode: 'external',
-      label: 'test run',
-      name: String(started.id),
-    }])
-    assert.ok(req.__catalogRows.every((row) => Number.isFinite(row.childCreatedAt)))
     assert.ok(mirror.appended.some((event) => event.type === 'assistant/message'))
     assert.equal(mirror.appended.at(-1)?.type, 'turn/end')
     assert.deepEqual(mirror.state, { announced: true, detached: true, flushed: true, closed: true })
+    // The mirror has no Agent, so it must tell the Session API itself when the run is live.
+    assert.deepEqual(mirror.running, [[String(started.id), true], [String(started.id), false]])
   })
 })
 

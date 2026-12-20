@@ -183,6 +183,7 @@ export class PiTranscriptMirror {
     } catch (error: unknown) {
       this.warn('append turn/end', error)
     }
+    this.publishRunning(false)
     try {
       await this.ctx.sessions.flush(session)
     } catch (error: unknown) {
@@ -221,6 +222,7 @@ export class PiTranscriptMirror {
       this.session = session
       this.data = data
       this.detach = detach
+      this.publishRunning(true)
       session.append('subagent/descriptor', {
         version: 3,
         mode: 'one-shot',
@@ -242,6 +244,23 @@ export class PiTranscriptMirror {
       this.ctx.logger.warn(
         `subagent-pi: transcript mirror unavailable, continuing without it: ${error instanceof Error ? error.message : String(error)}`,
       )
+    }
+  }
+
+  /**
+   * Tell the Session API whether the mirrored run is in flight. A mirror has
+   * no Agent, and only an Agent's status otherwise makes a Session run, so
+   * without this the subagent panel shows the run as inactive throughout.
+   * The service is optional: without it the transcript still mirrors.
+   */
+  private publishRunning(running: boolean): void {
+    const controller = (this.ctx as unknown as {
+      get?: (name: string) => { setExternalRunning(sessionId: SessionId, running: boolean): void } | undefined
+    }).get?.('sessionController')
+    try {
+      controller?.setExternalRunning(this.id, running)
+    } catch (error: unknown) {
+      this.warn(`publish running=${running}`, error)
     }
   }
 

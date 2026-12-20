@@ -234,20 +234,26 @@ pi 跑哪个模型、想多深，由三处决定——最左边设了的说了�
 
 ### 在 DSH UI 里打开 pi 转录
 
-DSH 原生 web UI（到 `dsh-v0.3.0-rc.4` 为止）把 subagent 目录里的每个外部运行都列成不可点击的静态行，无法打开。[`release-dsh-v0.3.0-rc.1.patch`](release-dsh-v0.3.0-rc.1.patch) 在 DSH 的 `ui-subagent` 客户端包里改掉了这一点：
+DSH 原生 web UI（到 `dsh-v0.3.0-rc.4` 为止）把 subagent 目录里的每个外部运行都列成不可点击的静态行，无法打开，而且从头到尾显示为未运行。[`release-dsh-v0.3.0-rc.1.patch`](release-dsh-v0.3.0-rc.1.patch) 改掉了这一点，另外还带着本包依赖的两处 DSH 改动：
 
 - provider 写入了真实子会话的外部运行——`mirrorSession` 对每次 pi 运行都会这样做——会像进程内子代理一样被列出和打开：运行中/已完成状态、耗时、token 总量，以及在目录和活动流里的点击跳转；
 - 子会话的侧栏聊天多了一条父子面包屑，可以链回父会话。
 
+补丁涉及 DSH 的四个包：
+
+- `ui-subagent`（客户端）：上面两条。
+- `api-session-controller`（宿主）：`sessionController.setExternalRunning(sessionId, running)`。会话只有在真实 Agent 运行时才算运行，而 pi 的镜像会话没有 Agent——provider 通过它声明运行的进行状态，面板的运行状态随之变化。
+- `subagent` 和 `tool-subagent`（宿主）：委派工具新增可选的 `description` 配置键，provider 也可以暴露可选的 `description`；二者都放在工具描述的最前面，让模型能区分措辞相同的工具。配置值优先于 provider 的，留空则回落到 provider 的。
+
 没有这个补丁时，镜像仍然会把转录写进会话存储，缺的只是 subagent 面板里的点击入口。
 
-把补丁打到 DSH 源码检出上，然后照常从该检出重新构建客户端：
+把补丁打到 DSH 源码检出上，然后照常从该检出重新构建 `ui-subagent`、`api-session-controller`、`subagent` 和 `tool-subagent`：
 
 ```bash
 git -C <deepseek-harness> apply <path-to-dsh-pi-agent>/release-dsh-v0.3.0-rc.1.patch
 ```
 
-补丁是针对 `release/dsh-v0.3.0-rc.1` 写的，在 `release/dsh-v0.3.0-rc.4` 上仍然能干净地打上。
+补丁就是 `dsh-v0.3.0-rc.4` 检出的 diff；改动 DSH 之后用 `git -C <deepseek-harness> diff HEAD > release-dsh-v0.3.0-rc.1.patch` 重新生成。
 
 ## 环境要求
 

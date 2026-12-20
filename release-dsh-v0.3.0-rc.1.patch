@@ -1,3 +1,146 @@
+diff --git a/packages/api/session-controller/src/index.ts b/packages/api/session-controller/src/index.ts
+index 0b923b13b9..c410e033d4 100644
+--- a/packages/api/session-controller/src/index.ts
++++ b/packages/api/session-controller/src/index.ts
+@@ -157,6 +157,7 @@ export class SessionController extends TypertRemoteService {
+       ctx.emit('api-session/added', this.listState.summaryFor(session))
+     })
+     ctx.on('session/disposed', (session) => {
++      this.listState.forgetExternalRunning(session.id)
+       ctx.emit('api-session/removed', session.id)
+     })
+     const publishAgentAvailability = ({ agent }: { agent: Agent }): undefined => {
+@@ -195,6 +196,18 @@ export class SessionController extends TypertRemoteService {
+     void task.finally(() => { this.promotions.delete(task) })
+   }
+ 
++  /**
++   * Declare whether a Session's out-of-process work runs now. For a Session
++   * with no live Agent, such as a subagent backend's mirror of an external
++   * execution, this is what makes the Session list and panel show it running;
++   * a live Agent's own status still decides otherwise.
++   * @param sessionId - the Session the external execution is mirrored into.
++   * @param running - whether the external execution is in flight.
++   */
++  setExternalRunning(sessionId: SessionId, running: boolean): void {
++    this.listState.setExternalRunning(sessionId, running)
++  }
++
+   /**
+    * Resolve or resume one ordinary Session for another Host API domain.
+    * @param sessionId - Session identity whose Agent owns the operation.
+diff --git a/packages/api/session-controller/src/list.ts b/packages/api/session-controller/src/list.ts
+index d059b7f0f6..81c1943562 100644
+--- a/packages/api/session-controller/src/list.ts
++++ b/packages/api/session-controller/src/list.ts
+@@ -23,6 +23,18 @@ const SEARCH_PROVIDER_CALL_LIMIT = 100
+ const SESSION_SEARCH_QUERY_MAX_CHARS = 500
+ const MESSAGE_TYPES = new Set(['user/message', 'assistant/message'])
+ 
++/**
++ * Publish one attached Session's summary and running state, as an Agent's
++ * availability or status change would.
++ * @param ctx - Host context carrying the Remote event source.
++ * @param session - the attached Session.
++ * @param summary - its current summary.
++ */
++function publishRunning(ctx: Context, session: Session, summary: SessionSummary): void {
++  ctx.emit('api-session/added', summary)
++  ctx.emit('api-session/status', session.id, summary.running)
++}
++
+ const imageLimitsSchema = z.object({
+   maxImageBytes: z.number().int().positive(),
+   maxImagesPerMessage: z.number().int().positive(),
+@@ -57,6 +69,46 @@ export class ApiSessionList {
+    */
+   constructor(private readonly ctx: Context, private readonly workSliceMs: number) {}
+ 
++  /**
++   * Sessions whose out-of-process work runs now. A Session otherwise runs only
++   * while its live Agent does; a backend that mirrors an external execution
++   * into a Session with no Agent declares it here.
++   */
++  private readonly externalRunning = new Set<SessionId>()
++
++  /**
++   * Declare whether a Session's out-of-process work runs now. A live Agent's
++   * own status still decides for a Session that has one.
++   * @param sessionId - the mirrored Session.
++   * @param running - whether the external execution is in flight.
++   */
++  setExternalRunning(sessionId: SessionId, running: boolean): void {
++    const changed = running ? !this.externalRunning.has(sessionId) : this.externalRunning.delete(sessionId)
++    if (!changed) return
++    if (running) this.externalRunning.add(sessionId)
++    const session = this.ctx.sessions.get(sessionId)
++    if (session === undefined) return
++    publishRunning(this.ctx, session, this.summaryFor(session))
++  }
++
++  /**
++   * Whether a Session runs now: its live Agent is running, or its external
++   * execution was declared running.
++   * @param sessionId - Session identity.
++   * @returns whether work is in flight.
++   */
++  isRunning(sessionId: SessionId): boolean {
++    return this.ctx.agents.get(sessionId)?.status === 'running' || this.externalRunning.has(sessionId)
++  }
++
++  /**
++   * Forget a disposed Session's external running fact, without publishing for it.
++   * @param sessionId - the disposed Session.
++   */
++  forgetExternalRunning(sessionId: SessionId): void {
++    this.externalRunning.delete(sessionId)
++  }
++
+   /**
+    * Acquire projection readers before exposing dependent operations.
+    * @returns when all required registrations are ready.
+@@ -95,7 +147,7 @@ export class ApiSessionList {
+       updatedAt: updatedAt(session.header, metadata),
+       agentAvailable: this.ctx.agents.get(session.id)?.session === session,
+       formatStatus: 'current',
+-      running: this.ctx.agents.get(session.id)?.status === 'running',
++      running: this.isRunning(session.id),
+       blank: metadata.blank,
+       ...listFields(session.header),
+       ...(projections === undefined ? {} : { projections }),
+diff --git a/packages/api/session-controller/tests/subagent-catalog.host.spec.ts b/packages/api/session-controller/tests/subagent-catalog.host.spec.ts
+index c61b111af2..8a50348055 100644
+--- a/packages/api/session-controller/tests/subagent-catalog.host.spec.ts
++++ b/packages/api/session-controller/tests/subagent-catalog.host.spec.ts
+@@ -97,6 +97,28 @@ describe('SessionController subagent catalog', () => {
+     }
+   })
+ 
++  it('reports a Session with no Agent as running once a backend declares it, and not after', async () => {
++    const { ctx, controller } = await bench({ stored: false })
++    const signal = new AbortController().signal
++    await createLiveSession(ctx, { id: PARENT, meta: { createdAt: 7, cwd: '/workspace' } })
++    expect(ctx.agents.get(PARENT)).toBeUndefined()
++    const row = async () => (await controller.list({}, signal)).items.find(item => item.sessionId === PARENT)
++    await expect(row()).resolves.toMatchObject({ running: false, agentAvailable: false })
++
++    const statuses: boolean[] = []
++    ctx.on('api-session/status', (sessionId, running) => {
++      if (sessionId === PARENT) statuses.push(running)
++    })
++    controller.setExternalRunning(PARENT, true)
++    controller.setExternalRunning(PARENT, true)
++    expect(statuses).toEqual([true])
++    await expect(row()).resolves.toMatchObject({ running: true, agentAvailable: false })
++
++    controller.setExternalRunning(PARENT, false)
++    expect(statuses).toEqual([true, false])
++    await expect(row()).resolves.toMatchObject({ running: false, agentAvailable: false })
++  })
++
+   it.each([false, true])('reads an uncached parent catalog without loading an Agent (explicit current format: %s)', async (withFormat) => {
+     const { ctx, controller } = await bench()
+     const stored = await ctx.sessionPersistence.stat(PARENT)
 diff --git a/packages/client/ui-subagent/src/client/SubagentCatalog.tsx b/packages/client/ui-subagent/src/client/SubagentCatalog.tsx
 index 48c8a8377c..ca2c4c8cf7 100644
 --- a/packages/client/ui-subagent/src/client/SubagentCatalog.tsx
@@ -300,3 +443,161 @@ index d181230ae8..525f69a44f 100644
    }
    ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
      name: 'sidebar.right.pane.tab',
+diff --git a/packages/subagent/subagent/src/types.ts b/packages/subagent/subagent/src/types.ts
+index e24d582daa..81d61becbc 100644
+--- a/packages/subagent/subagent/src/types.ts
++++ b/packages/subagent/subagent/src/types.ts
+@@ -303,6 +303,12 @@ export interface SubagentProvider {
+    * says nothing about tool registration, injected services, or authority inheritance.
+    */
+   readonly inheritsParentContext: boolean
++  /**
++   * What this provider's children are and when to delegate to them, put first
++   * in the description of every delegation tool bound to the provider. A
++   * tool's own configured `description` takes precedence over it.
++   */
++  readonly description?: string
+   /**
+    * Optional static provider-owned provider/model route for child Agent
+    * options. Consumers merge tool/model overrides over these values before
+diff --git a/packages/subagent/tool-subagent/README.md b/packages/subagent/tool-subagent/README.md
+index 8928ce038d..859f09b532 100644
+--- a/packages/subagent/tool-subagent/README.md
++++ b/packages/subagent/tool-subagent/README.md
+@@ -52,6 +52,7 @@ Load the subagent service, an in-process or remote backend, and this tool; then
+ | `agentPreset` | — | Default independent child preset id; requires in-process spawn |
+ | `allowedAgentPresets` | — | Non-empty preset-id allowlist exposed as the model's optional `agent_preset` enum; must include `agentPreset` when both are set |
+ | `maxDepth` | Host setting (`1`) | Absolute delegation-depth cap (`0` forbids delegation); `'provider-managed'` sends no cap to an out-of-process provider |
++| `description` | Provider's `description` | What this tool's backend is and when to pick it; put first in the tool description, before the generic delegation text. A configured value wins over the provider's, and blank counts as unset |
+ 
+ The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-tool-subagent) is the exhaustive source for every accepted field and its JSDoc.
+ 
+diff --git a/packages/subagent/tool-subagent/README.zh.md b/packages/subagent/tool-subagent/README.zh.md
+index c037063733..91b3606c5d 100644
+--- a/packages/subagent/tool-subagent/README.zh.md
++++ b/packages/subagent/tool-subagent/README.zh.md
+@@ -52,6 +52,7 @@ kind: "package-reference"
+ | `agentPreset` | — | 独立子级 preset 的默认 id；要求进程内 spawn |
+ | `allowedAgentPresets` | — | 非空 preset-id 白名单，作为模型可选的 `agent_preset` 枚举；与 `agentPreset` 同时配置时必须包含后者 |
+ | `maxDepth` | Host 设置（`1`） | 绝对委派深度上限（`0` 禁止委派）；`'provider-managed'` 不向进程外提供方发送上限 |
++| `description` | 提供方的 `description` | 这个工具的后端是什么、什么时候选它；放在工具描述最前面，后接通用委派说明。配置的值优先于提供方的，空白视为未设置 |
+ 
+ 生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-tool-subagent)是每个受支持字段及其 JSDoc 的穷尽式真源。
+ 
+diff --git a/packages/subagent/tool-subagent/src/index.ts b/packages/subagent/tool-subagent/src/index.ts
+index 354a7df2f7..5ec206c79e 100644
+--- a/packages/subagent/tool-subagent/src/index.ts
++++ b/packages/subagent/tool-subagent/src/index.ts
+@@ -81,6 +81,13 @@ export interface Config extends PresetSelectionConfig {
+    * the current Host subagent depth setting (default `1`) at each delegation.
+    */
+   maxDepth?: number | 'provider-managed'
++  /**
++   * What this tool's backend is and when to pick it, put before the generic
++   * delegation description so the model can tell same-worded tools apart.
++   * A blank string counts as omitted; the provider's `description` is used
++   * then.
++   */
++  description?: string
+ }
+ 
+ export const Config: z<Config> = z.object({
+@@ -103,6 +110,7 @@ export const Config: z<Config> = z.object({
+   agentPreset: z.string().min(1),
+   allowedAgentPresets: (z.array(z.string().min(1)).min(1) as z<string[] | undefined>).default(undefined),
+   maxDepth: z.union([z.natural().max(Number.MAX_SAFE_INTEGER), z.const('provider-managed' as const)]),
++  description: z.string(),
+ })
+ 
+ /**
+@@ -213,6 +221,8 @@ export function apply(ctx: Context, config: Config): void {
+   const mount = (subagentProvider: SubagentProvider): void => {
+     assertSubagentProviderConfiguration(subagentProvider)
+     const wording = providerWording(subagentProvider.inheritsParentContext)
++    const configured = config.description?.trim()
++    const ownWording = configured !== undefined && configured !== '' ? configured : subagentProvider.description?.trim() ?? ''
+     const providerRouteDefaults = subagentProvider.agentRouteDefaults
+     const providerSource = config.modelDiscovery === true ? ' Use a provider id listed by `list_subagent_models`.' : ''
+     const definition = defineTool({
+@@ -224,7 +234,8 @@ export function apply(ctx: Context, config: Config): void {
+         retirement: 'The subagent delegation tools are no longer available. Their instructions no longer apply.',
+         text: available => `Start independent delegations with ${available.map(name => `\`${name}\``).join(' or ')} together in one assistant message and continue useful work while they run. The concurrency limit of all the subagents is ${ctx.subagents.maxActiveSubagents}. When only waiting for their results remains, end your turn instead of sleeping or polling; the next result starts a new turn. Collect the subagent results required to complete the task before giving the user a final answer.\n\nBash, formatters, code generators, and scripts can overwrite concurrent edits without conflict detection; coordinate their changes explicitly. The agent integrating the work must review the final diff and run relevant tests.`,
+       },
+-      description: wording.description
++      description: (ownWording === '' ? '' : `${ownWording} `)
++        + wording.description
+         + ' This tool starts an independently managed subagent and immediately returns its name. If you are still online when it finishes, the runtime automatically delivers its completion notice. The notice includes the final answer unless the child sent you a message just before finishing.'
+         + (subagentProvider.continuable === true
+           ? ' Use `send_message` to steer it while running or continue its conversation after it finishes.'
+diff --git a/packages/subagent/tool-subagent/tests/description.spec.ts b/packages/subagent/tool-subagent/tests/description.spec.ts
+new file mode 100644
+index 0000000000..12f84ea55f
+--- /dev/null
++++ b/packages/subagent/tool-subagent/tests/description.spec.ts
+@@ -0,0 +1,37 @@
++import { describe, expect, it } from 'vitest'
++import * as tool from '../src/index.ts'
++import { setup } from './harness.ts'
++import { mountScriptedProvider } from './scripted-provider.ts'
++
++const descriptionOf = (ctx: Awaited<ReturnType<typeof setup>>, name = 'subagent') =>
++  ctx.tools.getAll().find(schema => schema.name === name)!.description ?? ''
++
++describe('tool description wording', () => {
++  it('leaves the generic description when nothing is configured', async () => {
++    const ctx = await setup({ provider: 'mock' })
++    expect(descriptionOf(ctx)).toMatch(/^Delegate a self-contained task to a subagent/)
++  })
++
++  it('puts a configured description first and keeps the generic text', async () => {
++    const ctx = await setup({ provider: 'mock', description: 'Runs the task on pi.' })
++    const description = descriptionOf(ctx)
++    expect(description.startsWith('Runs the task on pi. Delegate a self-contained task to a subagent')).toBe(true)
++    expect(description).toContain('immediately returns its name')
++  })
++
++  it('uses the description the provider carries', async () => {
++    const ctx = await setup({ provider: 'mock' })
++    await mountScriptedProvider(ctx, { name: 'worded', description: 'A pi child.' })
++    await ctx.plugin(tool, { provider: 'worded', toolName: 'worded_tool' })
++    expect(descriptionOf(ctx, 'worded_tool').startsWith('A pi child. Delegate a self-contained task')).toBe(true)
++  })
++
++  it('prefers the configured description over the provider one, and a blank counts as unset', async () => {
++    const ctx = await setup({ provider: 'mock' })
++    await mountScriptedProvider(ctx, { name: 'worded', description: 'A pi child.' })
++    await ctx.plugin(tool, { provider: 'worded', toolName: 'configured', description: 'Configured.' })
++    await ctx.plugin(tool, { provider: 'worded', toolName: 'blank', description: '  ' })
++    expect(descriptionOf(ctx, 'configured').startsWith('Configured. Delegate')).toBe(true)
++    expect(descriptionOf(ctx, 'blank').startsWith('A pi child. Delegate')).toBe(true)
++  })
++})
+diff --git a/packages/subagent/tool-subagent/tests/scripted-provider.ts b/packages/subagent/tool-subagent/tests/scripted-provider.ts
+index 7b7256d053..2d90d055fe 100644
+--- a/packages/subagent/tool-subagent/tests/scripted-provider.ts
++++ b/packages/subagent/tool-subagent/tests/scripted-provider.ts
+@@ -32,6 +32,8 @@ export interface Config {
+   diagnostic?: string
+   /** Start-time features advertised by the provider. */
+   capabilities?: Partial<SubagentCapabilities>
++  /** Leading wording of every delegation tool bound to the provider. */
++  description?: string
+   /** Whether tool descriptions say the child inherits this conversation. */
+   inheritsParentContext?: boolean
+   /** Provider-owned child route defaults. */
+@@ -46,6 +48,7 @@ export interface Config {
+ class ScriptedSubagentProvider implements SubagentProvider {
+   readonly capabilities: SubagentCapabilities
+   readonly inheritsParentContext: boolean
++  readonly description?: string
+   private started = 0
+ 
+   constructor(
+@@ -54,6 +57,7 @@ class ScriptedSubagentProvider implements SubagentProvider {
+   ) {
+     this.capabilities = { ...DEFAULT_CAPABILITIES, ...config.capabilities }
+     this.inheritsParentContext = config.inheritsParentContext ?? false
++    this.description = config.description
+   }
+ 
+   async start(request: SubagentStartRequest): Promise<SubagentRun> {

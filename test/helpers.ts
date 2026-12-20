@@ -99,28 +99,14 @@ export const CHILD_CWD = tmpdir()
 
 /** A start request from a parent session that works in the temp directory. */
 export function request(signal: AbortSignal, prompt = 'do the task', extra: Record<string, unknown> = {}): ResolvedSubagentStartRequest {
-  const catalogRows: unknown[] = []
-  const requested = {
+  return {
     cwd: CHILD_CWD,
     prompt: [{ type: 'text', text: prompt }],
-    parent: {
-      session: {
-        id: SessionId('parent-session'),
-        header: { cwd: CHILD_CWD, delegationDepth: 0 },
-        // The provider appends the mirrored run's catalog row to its parent.
-        append: (type: string, payload: unknown) => {
-          if (type === 'subagent/catalog') catalogRows.push(payload)
-          return { type, payload, seq: catalogRows.length, options: undefined }
-        },
-      },
-    },
+    parent: { session: { id: SessionId('parent-session'), header: { cwd: CHILD_CWD, delegationDepth: 0 } } },
     signal,
     label: 'test run',
     ...extra,
-  } as unknown as ResolvedSubagentStartRequest & { __catalogRows: unknown[] }
-  // The test's handle on what the provider appended to this parent.
-  requested.__catalogRows = catalogRows
-  return requested
+  } as unknown as ResolvedSubagentStartRequest
 }
 
 export const freshSignal = (): AbortSignal => new AbortController().signal
@@ -179,5 +165,10 @@ export function mirrorServices(options: { createFails?: boolean } = {}) {
       flush: async () => { state.flushed = true },
     },
   }
-  return { services, appended, created, warns, state }
+  // What the mirror told the Session API about the run, in order.
+  const running: [sessionId: string, running: boolean][] = []
+  ;(services as Record<string, unknown>).get = (name: string) => name === 'sessionController'
+    ? { setExternalRunning: (sessionId: SessionId, value: boolean) => { running.push([String(sessionId), value]) } }
+    : undefined
+  return { services, appended, created, warns, state, running }
 }

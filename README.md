@@ -234,20 +234,26 @@ Which model pi runs, and how hard it thinks, is decided in three places — the 
 
 ### Opening pi transcripts in the DSH UI
 
-The stock DSH web UI (through `dsh-v0.3.0-rc.4`) lists every external run in the subagent catalog as an inert row: it cannot be opened. [`release-dsh-v0.3.0-rc.1.patch`](release-dsh-v0.3.0-rc.1.patch) changes that in DSH's `ui-subagent` client package:
+The stock DSH web UI (through `dsh-v0.3.0-rc.4`) lists every external run in the subagent catalog as an inert row: it cannot be opened, and shows it as not running throughout. [`release-dsh-v0.3.0-rc.1.patch`](release-dsh-v0.3.0-rc.1.patch) changes that, and carries two more DSH changes this package relies on:
 
 - an external run whose provider wrote a real child Session — which `mirrorSession` does for every pi run — is listed and opened like an in-process child: live/done status, timing, token totals, and click-through from the catalog and the activity feed;
 - the sidebar chat of a child Session gains a parent/child breadcrumb that links back to its parent.
 
+The patch touches four DSH packages:
+
+- `ui-subagent` (client): the two bullets above.
+- `api-session-controller` (host): `sessionController.setExternalRunning(sessionId, running)`. A Session runs only while a live Agent does, and a mirrored pi Session has none — so the provider declares the run's live state through this and the panel's running status follows.
+- `subagent` and `tool-subagent` (host): a delegation tool takes an optional `description` config key, and a provider may expose an optional `description`; either is put first in the tool's description so the model can tell same-worded tools apart. A configured value wins over the provider's, and a blank one falls back to it.
+
 Without the patch the mirror still writes the transcript to the session store; only the click-through from the subagent panel is missing.
 
-Apply it to a DSH source checkout, then rebuild the client from that checkout as usual:
+Apply it to a DSH source checkout, then rebuild `ui-subagent`, `api-session-controller`, `subagent` and `tool-subagent` from that checkout as usual:
 
 ```bash
 git -C <deepseek-harness> apply <path-to-dsh-pi-agent>/release-dsh-v0.3.0-rc.1.patch
 ```
 
-The patch was written against `release/dsh-v0.3.0-rc.1` and still applies cleanly on `release/dsh-v0.3.0-rc.4`.
+The patch is kept as the diff of a DSH checkout at `dsh-v0.3.0-rc.4`; regenerate it with `git -C <deepseek-harness> diff HEAD > release-dsh-v0.3.0-rc.1.patch` after changing DSH.
 
 ## Requirements
 
