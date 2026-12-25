@@ -18,7 +18,7 @@ dsh-pi-agent  (this plugin: provider + rpc client + transcript mirror)
 pi --mode rpc   (the Pi agent loop, one-shot: in its own process, or in a container of its own)
 ```
 
-Each delegation spawns a fresh headless child in the parent session's working directory: bare Pi system prompt, its own tools (`read`/`bash`/`edit`/`write`), its own `AGENTS.md` discovery. Nothing from the parent conversation, persona, or tool surface crosses the process boundary — `inheritsParentContext: false`, zero prompt collision. The main DSH loop stays untouched: this plugin never calls `ctx.agents.setFactory`.
+Each delegation spawns a fresh headless child in the delegating call's working directory (the cwd DSH resolves for the call, which is not necessarily the parent session's initial one): bare Pi system prompt, its own tools (`read`/`bash`/`edit`/`write`), its own `AGENTS.md` discovery. Nothing from the parent conversation, persona, or tool surface crosses the process boundary — `inheritsParentContext: false`, zero prompt collision. The main DSH loop stays untouched: this plugin never calls `ctx.agents.setFactory`.
 
 ## Why
 
@@ -30,8 +30,7 @@ Pi is a minimal harness: a ~300-token system prompt, four tools, and zero mid-se
 - **Model parameters reported as Pi applied them** — Pi clamps a thinking level to what the selected model supports (one defined without `reasoning` has `off` only) and answers `success` all the same. The provider reads the level back, so a level Pi did not apply is a warning in the host log instead of a silent `off`.
 - **Profiles the model picks** — `capabilities.agentPreset`, where `profiles` is configured: a profile is a named set of model and container settings the deployment wrote, and a delegation names one with `agent_preset` — the one argument DSH's delegation tool passes through to a provider. The model picks between images, mounts, networks, models and thinking levels, and changes nothing else.
 - **Container mode** — with `container` configured, the provider starts a container runtime in place of `piPath`: one run is one container of the named image, the working directory mounted at its own path. No wrapper script, no compose file — the image is the setup.
-- **Structured output** — `capabilities.outputSchema`: when the caller supplies an `outputSchema`, the instruction to answer with one JSON value (plus the schema) rides along with the task, and the child's final JSON reply is validated locally against the seam's enforced schema subset (`type`, `properties`/`required`/`additionalProperties`, `items`, `enum`/`const`, exactly-one `oneOf`). A valid reply yields `SubagentResult.structured`; an invalid one settles the run as `stopReason: 'error'` with the violations in `diagnostic`.
-- **Graceful abort** — `abort` stops the run without killing the process; the provider returns whatever assistant text the child had already produced, with `stopReason: 'aborted'`. A run cancelled before its prompt is sent never starts a child.
+- **Graceful abort** — `dispose()` and the delegating call's abort signal both stop the run through Pi's `abort` command first (a run cancelled before its prompt goes out never starts one); teardown then escalates SIGTERM → SIGKILL over the child's whole process group, so neither a wedged child nor a wrapper script around pi can outlive it.
 - **Pi-side failures reported** — Pi ends a failed turn exactly like a finished one; only the final assistant message carries the failure. A run that fails on Pi's side (retries exhausted) settles as `stopReason: 'error'` with Pi's error text in `diagnostic`, instead of passing earlier text off as the result. A run Pi retries or continues (auto-compaction) is awaited to its real end.
 - **Startup failures surfaced** — a `pi` that cannot start (bad `piPath`, a wrapper that fails to launch) fails the run at once with the spawn error; the child's stderr and its exit line go to the host log.
 - **Bounded teardown** — every run ends by closing the child's stdin and signalling its process group, SIGTERM first and SIGKILL if it does not exit within a short grace window. The signal goes to the group, so the Pi really running behind a wrapper script or a container is stopped even where the wrapper neither forwards signals nor passes on the end of stdin. A SIGKILL ends the runtime's own process and not what it started, so a container the plugin started is then removed by the name the plugin gave it.
@@ -78,7 +77,7 @@ The bundle adds a **second** delegation tool (`subagent_pi`) bound to pi; the pr
 | --- | --- | --- | --- |
 | `providerName` | `string` | `'pi'` | Provider name on `ctx.subagents` (unique per mounted instance) |
 | `piPath` | `string` | `'pi'` | Pi executable; resolved from `PATH` (or a wrapper script). Not read when `container` is configured |
-| `cwd` | `string` | parent session's cwd | Working directory override for children |
+| `cwd` | `string` | — | Working directory override; omitted, the child starts in the delegating call's working directory — the cwd DSH resolves for that call, not the parent session's initial one |
 | `model` | `string` | — | Model route (`provider/model`) for every run; a profile's model, or one the call names itself, wins |
 | `thinkingLevel` | `string` | — | Pi thinking level for every run (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`); a profile's level, or a reasoning effort the call names, wins. Omit for pi's own default |
 | `args` | `string[]` | — | Extra pi CLI args (e.g. `--append-system-prompt <file>` injects a system prompt into every child) |
@@ -88,7 +87,7 @@ The bundle adds a **second** delegation tool (`subagent_pi`) bound to pi; the pr
 | `container` | `object` | — | Run pi in a container the plugin starts: [Running pi in a container](#running-pi-in-a-container) |
 | `profiles` | `object` | — | Named model and container settings the model picks per call: [Profiles](#profiles-settings-the-model-picks-per-call) |
 
-To expose the model fields on the tool itself, set `modelSelection: true` on `tool-subagent` (requires the provider's `agentOptions` capability, which this provider declares). Those fields name routes DSH knows — they are checked against the host's model-selection setting, or the parent's own route — so a provider only pi knows cannot be picked that way: put model parameters on a [profile](#profiles-settings-the-model-picks-per-call) instead. `outputSchema` is a seam-level capability: pass the schema to `ctx.subagents.startActivation(...)` from a tool or workflow that wants structured results.
+To expose the model fields on the tool itself, set `modelSelection: true` on `tool-subagent` (requires the provider's `agentOptions` capability, which this provider declares). Those fields name routes DSH knows — they are checked against the host's model-selection setting, or the parent's own route — so a provider only pi knows cannot be picked that way: put model parameters on a [profile](#profiles-settings-the-model-picks-per-call) instead. `agentOptions` carries `provider`, `model` and `reasoningEffort` only — Pi RPC 1.11.0 has no output-limit command, so a delegation that also sets `maxTokens` is refused at once with an error naming it, rather than being ignored.
 
 ### Wrapper scripts and containers
 
@@ -230,11 +229,12 @@ Which model pi runs, and how hard it thinks, is decided in three places — the 
 - The model is a pi route (`provider/model`), sent as `set_model` before the prompt. One pi does not know is reported in the host log, and pi's default is kept.
 - The thinking level is one of pi's — `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` — sent as `set_thinking_level` right after the model. A call's `reasoningEffort` counts where it is one of those names (DSH's `none` is pi's `off`); any other id is reported, and the next level in line applies.
 - What "the call" carries is the `agentOptions` set on the tool itself — which therefore beats every profile. With `modelSelection: true` the model's own `provider`/`model`/`reasoning_effort` fields are the call's too, and so is the host setting's default child route, a DSH route pi is unlikely to know; leave `modelSelection` off, and the call is the tool's `agentOptions` and nothing else.
+- **No output limit** — Pi RPC 1.11.0 cannot cap a child's output, so `agentOptions` takes `provider`, `model` and `reasoningEffort` and nothing else: a call that also sets `maxTokens` fails at once with an error naming it, instead of the limit being dropped on the floor.
 - Pi clamps a level to what the selected model supports — a model defined without `reasoning` has `off` only; `xhigh` and `max` take an explicit mapping — and answers `success` either way. The provider reads the level back after setting it, and warns: `thinking level "high" was asked for, but pi set "off" for tianyi/Xing4.1-Preview …`. For a model that does reason, that is its definition to fix (`"reasoning": true` in pi's `models.json`).
 
 ### Opening pi transcripts in the DSH UI
 
-The stock DSH web UI (through `dsh-v0.3.0-rc.4`) lists every external run in the subagent catalog as an inert row: it cannot be opened, and shows it as not running throughout. [`release-dsh-v0.3.0-rc.1.patch`](release-dsh-v0.3.0-rc.1.patch) changes that, and carries two more DSH changes this package relies on:
+The stock DSH web UI (through `dsh-v0.4.0-alpha.1`) lists every external run in the subagent catalog as an inert row: it cannot be opened, and shows it as not running throughout. [`release-dsh-v0.3.0-rc.1.patch`](release-dsh-v0.3.0-rc.1.patch) changes that, and carries two more DSH changes this package relies on:
 
 - an external run whose provider wrote a real child Session — which `mirrorSession` does for every pi run — is listed and opened like an in-process child: live/done status, timing, token totals, and click-through from the catalog and the activity feed;
 - the sidebar chat of a child Session gains a parent/child breadcrumb that links back to its parent.
@@ -245,7 +245,7 @@ The patch touches four DSH packages:
 - `api-session-controller` (host): `sessionController.setExternalRunning(sessionId, running)`. A Session runs only while a live Agent does, and a mirrored pi Session has none — so the provider declares the run's live state through this and the panel's running status follows.
 - `subagent` and `tool-subagent` (host): a delegation tool takes an optional `description` config key, and a provider may expose an optional `description`; either is put first in the tool's description so the model can tell same-worded tools apart. A configured value wins over the provider's, and a blank one falls back to it.
 
-Without the patch the mirror still writes the transcript to the session store; only the click-through from the subagent panel is missing.
+Without the patch the mirror still writes the transcript to the session store — but the catalog click-through, the live running status of a mirrored run, and the tool-description enhancements are unavailable, and a configured `description` may fall back to the tool's generic one.
 
 Apply it to a DSH source checkout, then rebuild `ui-subagent`, `api-session-controller`, `subagent` and `tool-subagent` from that checkout as usual:
 
@@ -253,15 +253,15 @@ Apply it to a DSH source checkout, then rebuild `ui-subagent`, `api-session-cont
 git -C <deepseek-harness> apply <path-to-dsh-pi-agent>/release-dsh-v0.3.0-rc.1.patch
 ```
 
-The patch is kept as the diff of a DSH checkout at `dsh-v0.3.0-rc.4`; regenerate it with `git -C <deepseek-harness> diff HEAD > release-dsh-v0.3.0-rc.1.patch` after changing DSH.
+The patch file keeps its historical name; it carries only the DSH changes this package depends on — the twelve files in the patch — and has been reverse-verified against a checkout of `dsh-v0.4.0-alpha.1` with the local patches applied. Apply it to a clean checkout of that release, not to a workspace that already carries other local changes. Regenerate it with `git -C <deepseek-harness> diff HEAD > release-dsh-v0.3.0-rc.1.patch` after changing DSH.
 
 ## Requirements
 
-- Node.js as required by your DSH release (`@deepseek-ai/dsh` 0.3.0-rc declares `^24.22.3 || >=26.13.1`)
+- Node.js as required by your DSH release (`@deepseek-ai/dsh` 0.4.0-alpha.1 declares `^24.22.3 || >=26.13.1`)
 - [`pi`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) (`npm i -g @earendil-works/pi-coding-agent`) on `PATH` (or pass `piPath`) — not needed in container mode, where the image brings it. Version 0.87 or newer is recommended: older versions do not emit `agent_settled`, so every run settles two seconds after it ends.
 - In container mode: `podman` or `docker` on the `PATH` DSH runs with (or `container.runtime` naming one), and the image stored locally.
 - [DSH](https://www.npmjs.com/package/@deepseek-ai/dsh) (`npm i -g @deepseek-ai/dsh`) with a profile exposing `sessions` and `subagents` services (the standard subagent assembly)
-- Peer deps: `@deepseek-ai/cordis`, `@deepseek-ai/dsh-llm`, `@deepseek-ai/dsh-session`, `@deepseek-ai/dsh-subagent`
+- Peer deps: `@deepseek-ai/cordis`, `@deepseek-ai/schemastery`, `@deepseek-ai/dsh-llm`, `@deepseek-ai/dsh-session`, `@deepseek-ai/dsh-subagent`
 
 Related: the [pi ecosystem](https://github.com/earendil-works/pi) also has [pi-gui](https://github.com/minghinmatthewlam/pi-gui), [pi-hosts](https://github.com/hunvreus/pi-hosts), [pi-zentui](https://www.npmjs.com/package/pi-zentui); DSH natively bridges [Claude Code](https://www.npmjs.com/package/@deepseek-ai/dsh-subagent-claude-code) and [Codex](https://www.npmjs.com/package/@deepseek-ai/dsh-subagent-codex) as subagent engines — dsh-pi-agent adds **pi** as an engine the same way.
 

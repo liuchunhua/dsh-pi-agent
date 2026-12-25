@@ -63,7 +63,6 @@ import type {
 } from '@deepseek-ai/dsh-subagent'
 import { DEFAULT_RESPONSE_TIMEOUT_MS, PiRpcClient } from './rpc-client.ts'
 import { PiTranscriptMirror } from './mirror.ts'
-import { parseStructured, structuredInstruction } from './structured.ts'
 import {
   containerLaunch,
   removeContainer,
@@ -108,7 +107,7 @@ export interface Config {
   model?: string
   /** Pi thinking level for every run (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Omit for pi's own default. */
   thinkingLevel?: string
-  /** Working-directory override; omit to inherit the delegating parent session's cwd. */
+  /** Working-directory override; omit to run in the directory DSH resolved for the request (the parent session's, captured on the request). */
   cwd?: string
   /** Extra arguments passed to every pi invocation (e.g. `['--no-context-files']`). */
   args?: string[]
@@ -210,14 +209,18 @@ function promptText(prompt: readonly ContentBlock[]): string {
     .trim()
 }
 
-/** Resolve the child cwd: configured override, else the parent session's cwd. */
+/**
+ * Resolve the child cwd: configured override, else the request's resolved
+ * directory. DSH 0.4 captures the absolute child directory on the request
+ * before `start` (`ResolvedSubagentStartRequest.cwd`), so the parent
+ * session's header is not consulted — a call's own directory is the default.
+ */
 function resolveCwd(configured: string | undefined, request: ResolvedSubagentStartRequest): string {
   if (configured !== undefined && configured !== '') return configured
-  const parentCwd = request.parent.session.header.cwd
-  if (parentCwd === undefined) {
-    throw new Error('subagent-pi: parent session has no cwd and no cwd override is configured')
+  if (typeof request.cwd !== 'string' || request.cwd === '') {
+    throw new Error('subagent-pi: the request names no cwd and no cwd override is configured')
   }
-  return parentCwd
+  return request.cwd
 }
 
 /**
@@ -265,6 +268,25 @@ function readPiError(errorMessage: unknown): string {
 }
 
 /**
+ * Truncate a diagnostic to at most 4096 UTF-8 bytes without cutting a
+ * multibyte sequence or a UTF-16 surrogate pair in half: iterating code
+ * points keeps every character whole on both sides of the cut, so no
+ * replacement character is ever produced.
+ */
+function truncateDiagnostic(text: string, maxBytes = 4096): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
+  let kept = ''
+  let bytes = 0
+  for (const char of text) {
+    const size = Buffer.byteLength(char, 'utf8')
+    if (bytes + size > maxBytes) break
+    kept += char
+    bytes += size
+  }
+  return kept
+}
+
+/**
  * How long an `agent_end` may go without `agent_settled` — or without another
  * run starting — before it is taken as the end of the prompt.
  */
@@ -283,7 +305,6 @@ class PiSubagentProvider implements SubagentProvider {
     private readonly config: Required<Pick<Config, 'piPath' | 'timeoutMs' | 'commandTimeoutMs'>> & Config,
   ) {
     this.capabilities = {
-      outputSchema: true,
       depthLimit: false,
       agentOptions: true,
       // Only where profiles are configured: the seam admits an `agentPreset`
@@ -341,6 +362,17 @@ class PiSubagentProvider implements SubagentProvider {
       throw new Error('subagent-pi: request prompt contains no text')
     }
 
+    // Pi RPC 1.11.0 has no maxTokens command or CLI option — only
+    // `set_model` and `set_thinking_level` — so a call that asks for a
+    // maxTokens cannot be honoured. Refuse before any child process (or
+    // mirror session) starts rather than dropping the option in silence.
+    if (request.agentOptions?.maxTokens !== undefined) {
+      throw new Error(
+        'subagent-pi: request.agentOptions.maxTokens is not supported: Pi RPC 1.11.0 has no maxTokens command or CLI option ' +
+          '(only set_model and set_thinking_level); drop maxTokens from the delegation call',
+      )
+    }
+
     const cwd = resolveCwd(this.config.cwd, request)
     // The profile the call named, if any: it decides the run's model settings
     // and, in container mode, the container it runs in.
@@ -356,6 +388,9 @@ class PiSubagentProvider implements SubagentProvider {
         parentSession: request.parent.session.id,
         delegationDepth: (request.parent.session.header.delegationDepth ?? 0) + 1,
         label: request.label ?? task.slice(0, 80),
+        // The descriptor names the provider this run belongs to: the
+        // configured name, not a hardcoded 'pi'.
+        providerName: this.name,
       })
     const id = mirror?.id ?? SessionId(`pi-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`)
     mirror?.start(task)
@@ -371,31 +406,14 @@ class PiSubagentProvider implements SubagentProvider {
     // mid-flight, so callers keep whatever the child had already produced.
     let partial = ''
 
-    // A structured-output request turns the final reply into one JSON value:
-    // the instruction rides along with the task and the reply is validated
-    // locally against the seam's enforced schema subset.
-    const schema = request.outputSchema
-    const prompt = schema === undefined ? task : `${task}\n\n${structuredInstruction(schema)}`
-
     const result = (async (): Promise<SubagentResult> => {
       let outcome: 'completed' | 'aborted' | 'error' = 'error'
       let diagnostic: string | undefined
       try {
-        const output = await this.runRpc(prompt, cwd, id, controller.signal, request.agentOptions, profile, (text) => { partial = text }, mirror)
+        const output = await this.runRpc(task, cwd, id, controller.signal, request.agentOptions, profile, (text) => { partial = text }, mirror)
         if (controller.signal.aborted) {
           outcome = 'aborted'
           return { output: toOutput(output), stopReason: 'aborted' }
-        }
-        if (schema !== undefined) {
-          const parsed = parseStructured(output, schema)
-          if (!parsed.ok) {
-            outcome = 'error'
-            diagnostic = `structured output rejected: ${parsed.violations.slice(0, 8).join('; ')}`
-            this.ctx.logger.warn(`subagent-pi "${this.name}": ${diagnostic}`)
-            return { output: toOutput(output), stopReason: 'error', diagnostic }
-          }
-          outcome = 'completed'
-          return { output: toOutput(output), stopReason: 'completed', structured: parsed.value }
         }
         outcome = 'completed'
         return { output: toOutput(output), stopReason: 'completed' }
@@ -405,7 +423,7 @@ class PiSubagentProvider implements SubagentProvider {
           return { output: toOutput(partial), stopReason: 'aborted' }
         }
         const message = error instanceof Error ? error.message : String(error)
-        diagnostic = message.slice(0, 4096)
+        diagnostic = truncateDiagnostic(message)
         this.ctx.logger.warn(`subagent-pi "${this.name}": child run failed: ${message}`)
         return { output: toOutput(partial), stopReason: 'error', diagnostic }
       } finally {
@@ -437,7 +455,7 @@ class PiSubagentProvider implements SubagentProvider {
     cwd: string,
     id: string,
     signal: AbortSignal,
-    agentOptions: { provider?: string; model?: string; reasoningEffort?: string } | undefined,
+    agentOptions: { provider?: string; model?: string; reasoningEffort?: string; maxTokens?: number } | undefined,
     profile: Profile | undefined,
     onText: (text: string) => void,
     mirror: PiTranscriptMirror | undefined,

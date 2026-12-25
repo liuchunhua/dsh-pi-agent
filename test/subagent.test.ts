@@ -87,6 +87,37 @@ describe('model routing', () => {
   })
 })
 
+describe('agentOptions pi cannot honour', () => {
+  test('maxTokens is refused before any child process starts', async () => {
+    const mark = fakePi.mark()
+    await assert.rejects(
+      startRun(mount(base).provider, request(freshSignal(), 'do the task', {
+        agentOptions: { provider: 'fake', model: 'm', maxTokens: 8192 },
+      })),
+      /subagent-pi: request\.agentOptions\.maxTokens is not supported: Pi RPC 1\.11\.0 has no maxTokens command or CLI option/,
+    )
+    // Nothing reached the fake pi: no child was spawned at all.
+    assert.deepEqual(fakePi.since(mark), [])
+  })
+
+  test('maxTokens is refused before the mirror opens a session', async () => {
+    const mirror = mirrorServices()
+    await assert.rejects(
+      startRun(mount({ ...base, mirrorSession: true }, mirror.services).provider, request(freshSignal(), 'do the task', {
+        agentOptions: { maxTokens: 1 },
+      })),
+      /subagent-pi: request\.agentOptions\.maxTokens is not supported/,
+    )
+    assert.deepEqual(mirror.created, [])
+  })
+
+  test('agentOptions without maxTokens still routes the model', async () => {
+    const mark = fakePi.mark()
+    await run(base, freshSignal(), 'do the task', { agentOptions: { provider: 'fake', model: 'm', maxTokens: undefined } })
+    assert.deepEqual(fakePi.since(mark).slice(1), ['recv set_model fake/m', 'recv prompt '])
+  })
+})
+
 describe('cancellation', () => {
   test('a request cancelled before start never spawns a child', async () => {
     const mark = fakePi.mark()
@@ -173,6 +204,48 @@ describe('pi-side failures', () => {
   })
 })
 
+describe('diagnostics are byte-truncated without splitting characters', () => {
+  /** The diagnostic of a failing run whose pi error text is `text`. */
+  const failingDiagnostic = async (text: string): Promise<string> => {
+    const result = await run(base, freshSignal(), `[[error]][[message]]${text}[[/message]]`)
+    assert.equal(result.stopReason, 'error')
+    return result.diagnostic ?? ''
+  }
+
+  test('a long CJK diagnostic is cut at the byte limit, whole characters only', async () => {
+    const text = '错误'.repeat(3000) // 18000 bytes: far past the limit
+    const diagnostic = await failingDiagnostic(text)
+    const full = `subagent-pi: pi run failed: ${text}`
+
+    assert.ok(Buffer.byteLength(diagnostic, 'utf8') <= 4096, 'the diagnostic never exceeds 4096 bytes')
+    assert.ok(Buffer.byteLength(diagnostic, 'utf8') > 4096 - 3, 'the cut lands at the byte limit, not early')
+    assert.ok(full.startsWith(diagnostic), 'truncation only cuts the tail')
+    assert.ok(!diagnostic.includes('\uFFFD'), 'no replacement character')
+  })
+
+  test('an emoji diagnostic keeps surrogate pairs whole', async () => {
+    const text = '😀'.repeat(1500) // 6000 bytes
+    const diagnostic = await failingDiagnostic(text)
+    const full = `subagent-pi: pi run failed: ${text}`
+
+    assert.ok(Buffer.byteLength(diagnostic, 'utf8') <= 4096)
+    assert.ok(Buffer.byteLength(diagnostic, 'utf8') > 4096 - 4)
+    assert.ok(full.startsWith(diagnostic))
+    assert.ok(!diagnostic.includes('\uFFFD'))
+    // No lone surrogate survives the cut: a whole pair iterates as one two-unit
+    // character, a split one as a single unit.
+    assert.ok(![...diagnostic].some((ch) => ch.length === 1 && ch >= '\uD800' && ch <= '\uDFFF'))
+  })
+
+  test('a diagnostic of exactly 4096 bytes passes whole', async () => {
+    const text = 'a'.repeat(4096 - 'subagent-pi: pi run failed: '.length)
+    const diagnostic = await failingDiagnostic(text)
+
+    assert.equal(diagnostic, `subagent-pi: pi run failed: ${text}`)
+    assert.equal(Buffer.byteLength(diagnostic, 'utf8'), 4096)
+  })
+})
+
 describe('pi without agent_settled (before 0.87)', () => {
   test('a run settles after a short grace instead of being cut at agent_end', async () => {
     const started = Date.now()
@@ -232,7 +305,7 @@ describe('startup failures and diagnostics', () => {
   })
 })
 
-describe('timeouts and structured output', () => {
+describe('timeouts', () => {
   test('a run past timeoutMs ends as an error', async () => {
     const result = await run({ ...base, timeoutMs: 300 }, freshSignal(), '[[slow]]')
     assert.equal(result.stopReason, 'error')
@@ -248,20 +321,6 @@ describe('timeouts and structured output', () => {
     } finally {
       delete process.env.FAKE_PI_STARTUP_MS
     }
-  })
-
-  const schema = { type: 'object', properties: { files: { type: 'array', items: { type: 'string' } } }, required: ['files'] }
-
-  test('a valid structured reply yields SubagentResult.structured', async () => {
-    const result = await run(base, freshSignal(), '[[reply]]{"files":["a","b"]}[[/reply]]', { outputSchema: schema })
-    assert.equal(result.stopReason, 'completed')
-    assert.deepEqual(result.structured, { files: ['a', 'b'] })
-  })
-
-  test('an invalid structured reply ends as an error listing the violations', async () => {
-    const result = await run(base, freshSignal(), '[[reply]]{"files":1}[[/reply]]', { outputSchema: schema })
-    assert.equal(result.stopReason, 'error')
-    assert.equal(result.diagnostic, 'structured output rejected: value.files: expected array, got number')
   })
 })
 
@@ -329,6 +388,24 @@ describe('container mode', () => {
       host.log.some(line => line.startsWith('info subagent-pi "pi": [pi:container] ') && line.includes(`${FAKE_RUNTIME} run --rm -i --pull never --name dsh-pi-`)),
       host.log.join('\n'),
     )
+  })
+
+  test('starts in the request’s cwd when it differs from the parent header’s', async () => {
+    // DSH 0.4 resolves the child directory on the request; the parent session's
+    // header must not stand in for it. The mount is the observable: the run's
+    // own directory is the one mounted and worked in.
+    const own = tempDir('dsh-pi-agent-cwd-')
+    const host = mount(container)
+    const mark = fakePi.mark()
+    const started = await startRun(host.provider, request(freshSignal(), '[[reply]]elsewhere[[/reply]]', { cwd: own }))
+    const result = await within(started.result, 15000)
+    const lines = fakePi.since(mark)
+
+    assert.equal(result.stopReason, 'completed')
+    const run = runtimeRun(lines)
+    assert.ok(run.options.includes(`${own}:${own}`), lines.join('\n'))
+    assert.ok(!run.options.includes(`${CHILD_CWD}:${CHILD_CWD}`), 'the parent header’s directory must not be used')
+    assert.deepEqual(run.options.slice(-2), ['-w', own])
   })
 
   test('an image that is not stored fails the run before anything is started', async () => {

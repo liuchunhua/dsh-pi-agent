@@ -1,7 +1,7 @@
 {
   "name": "dsh-pi-agent",
   "version": "0.2.0",
-  "description": "Run the Pi coding agent (@earendil-works/pi-coding-agent) as a DeepSeek Harness (@deepseek-ai/dsh) subagent engine: a subagent provider that delegates tasks to a headless `pi --mode rpc` child (per-run model routing, structured output, graceful abort, mirrored transcripts).",
+  "description": "Run the Pi coding agent (@earendil-works/pi-coding-agent) as a DeepSeek Harness (@deepseek-ai/dsh) subagent engine: a subagent provider that delegates tasks to a headless `pi --mode rpc` child (per-run model routing, graceful abort, mirrored transcripts).",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -52,23 +52,28 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.0.1",
+    "@deepseek-ai/schemastery": "^3.20.2-alpha.3",
     "@deepseek-ai/dsh-llm": ">=0.1.0",
     "@deepseek-ai/dsh-session": ">=0.1.0",
     "@deepseek-ai/dsh-subagent": ">=0.1.0"
   },
+  "engines": {
+    "dsh": "^0.4.0-alpha.1"
+  },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.2.1",
-    "@deepseek-ai/schemastery": "3.20.0-alpha.3",
-    "@deepseek-ai/dsh-llm": "0.3.0-rc.4",
-    "@deepseek-ai/dsh-scope": "0.3.0-rc.4",
-    "@deepseek-ai/dsh-session": "0.3.0-rc.4",
-    "@deepseek-ai/dsh-session-data": "0.3.0-rc.4",
-    "@deepseek-ai/dsh-subagent": "0.3.0-rc.4",
+    "@deepseek-ai/cordis": "4.2.2-alpha.3",
+    "@deepseek-ai/schemastery": "3.20.2-alpha.3",
+    "@deepseek-ai/dsh-llm": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-scope": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-session": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-session-data": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-subagent": "0.4.0-alpha.1",
     "@types/node": "^26.2.0",
     "typescript": "^5.5.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "npm run clean && tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node -e \"require('node:fs').rmSync('.test-build', { recursive: true, force: true })\" && tsc -p tsconfig.test.json && node --test .test-build/test/*.test.js",
     "prepublishOnly": "npm run typecheck && npm test && npm run build"

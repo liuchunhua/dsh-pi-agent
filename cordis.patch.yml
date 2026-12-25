@@ -19,8 +19,9 @@
         provider: pi
         toolName: subagent_pi
         description: >-
-          Delegates to the pi coding-agent engine (an out-of-process child run
-          inside the pi-docker container). Pick this tool for pi-engine children;
+          Delegates to the pi coding-agent engine (an out-of-process child run;
+          on the host via the configured pi path, or in a container when
+          container mode is configured). Pick this tool for pi-engine children;
           use the native `subagent` tool for default DSH-native children.
         modelSelection: false
         maxDepth: 'provider-managed'

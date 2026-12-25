@@ -2,10 +2,11 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Context } from '@deepseek-ai/cordis'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { SUBAGENT_DESCRIPTOR_VERSION } from '@deepseek-ai/dsh-subagent'
 import { PiTranscriptMirror, type MirrorOptions } from '../src/mirror.ts'
 import { mirrorServices, type AppendedEvent } from './helpers.ts'
 
-const options: MirrorOptions = { cwd: '/work', parentSession: SessionId('parent-session'), delegationDepth: 1, label: 'a label' }
+const options: MirrorOptions = { cwd: '/work', parentSession: SessionId('parent-session'), delegationDepth: 1, label: 'a label', providerName: 'pi' }
 
 /** An assistant message as Pi streams it, with a usage block. */
 const assistant = (content: unknown[], extra: Record<string, unknown> = {}): unknown => ({
@@ -59,7 +60,7 @@ test('mirrors a tool-using run as one turn with a step per assistant message', a
     'step/end', 'turn/end',
   ])
   assert.deepEqual(m.created, [mirror.id])
-  assert.deepEqual(payloadOf(m.appended, 'subagent/descriptor'), { version: 3, mode: 'one-shot', provider: 'pi', label: 'a label' })
+  assert.deepEqual(payloadOf(m.appended, 'subagent/descriptor'), { version: SUBAGENT_DESCRIPTOR_VERSION, mode: 'one-shot', provider: 'pi', label: 'a label' })
   assert.deepEqual(payloadOf<{ content: { text: string }[] }>(m.appended, 'user/message').content, [{ type: 'text', text: 'read a.txt' }])
   assert.deepEqual(payloadOf(m.appended, 'step/start', 0), { turn: 1, step: 1 })
   assert.deepEqual(payloadOf(m.appended, 'step/start', 1), { turn: 1, step: 2 })
@@ -156,4 +157,85 @@ test('close is idempotent and later events are dropped', async () => {
   await mirror.close('completed')
 
   assert.equal(m.appended.length, count)
+})
+
+test('the descriptor names the provider the mirror was given, not a hardcoded pi', async () => {
+  const m = mirrorServices()
+  const mirror = PiTranscriptMirror.create(m.services as unknown as Context, { ...options, providerName: 'pi-team' })
+  mirror.start('task')
+  mirror.onPiEvent({ type: 'message_end', message: assistant([{ type: 'text', text: 'done' }]) })
+  await mirror.close('completed')
+
+  assert.deepEqual(payloadOf(m.appended, 'subagent/descriptor'), { version: SUBAGENT_DESCRIPTOR_VERSION, mode: 'one-shot', provider: 'pi-team', label: 'a label' })
+  assert.deepEqual(m.state, { announced: true, detached: true, flushed: true, closed: true })
+})
+
+test('a session that cannot be announced is rolled back: the enter undone, the data closed', async () => {
+  const m = mirrorServices({ announceFails: true })
+  const mirror = PiTranscriptMirror.create(m.services as unknown as Context, options)
+  mirror.start('task')
+  mirror.onPiEvent({ type: 'agent_start' })
+  await mirror.close('completed')
+
+  // Nothing was appended, and both the enter's detach and the store's close ran.
+  assert.deepEqual(m.appended, [])
+  assert.equal(m.state.announced, false)
+  assert.equal(m.state.detached, true)
+  assert.equal(m.state.closed, true)
+  // One log: the rollback itself does not warn, only the give-up does.
+  assert.equal(m.warns.length, 1)
+  assert.match(m.warns[0] ?? '', /transcript mirror unavailable, continuing without it: the session service rejected the announcement/)
+})
+
+test('a session that cannot be prepared is rolled back: the data closed, nothing announced', async () => {
+  const m = mirrorServices({ prepareFails: true })
+  const mirror = PiTranscriptMirror.create(m.services as unknown as Context, options)
+  mirror.start('task')
+  mirror.onPiEvent({ type: 'agent_start' })
+  await mirror.close('completed')
+
+  // The store data was created, so the rollback must close it: nothing is
+  // entered, announced, appended, or owned by the mirror.
+  assert.deepEqual(m.created, [mirror.id])
+  assert.deepEqual(m.appended, [])
+  assert.equal(m.state.announced, false)
+  assert.equal(m.state.detached, false)
+  assert.equal(m.state.closed, true)
+  assert.equal(m.warns.length, 1)
+  assert.match(m.warns[0] ?? '', /transcript mirror unavailable, continuing without it: the session service could not prepare the session/)
+})
+
+test('a session that cannot be entered is rolled back: the data closed, no detach to call', async () => {
+  const m = mirrorServices({ enterFails: true })
+  const mirror = PiTranscriptMirror.create(m.services as unknown as Context, options)
+  mirror.start('task')
+  mirror.onPiEvent({ type: 'agent_start' })
+  await mirror.close('completed')
+
+  // Enter failed, so there is no detach: the rollback still closes the data
+  // the create opened, exactly once and without a second log.
+  assert.deepEqual(m.created, [mirror.id])
+  assert.deepEqual(m.appended, [])
+  assert.equal(m.state.announced, false)
+  assert.equal(m.state.detached, false)
+  assert.equal(m.state.closed, true)
+  assert.equal(m.warns.length, 1)
+  assert.match(m.warns[0] ?? '', /transcript mirror unavailable, continuing without it: the session service could not enter the session/)
+})
+
+test('an append that fails after the session is open still lets close() release it', async () => {
+  const m = mirrorServices({ appendFails: true })
+  const mirror = PiTranscriptMirror.create(m.services as unknown as Context, options)
+  mirror.start('task')
+  mirror.onPiEvent({ type: 'agent_start' })
+  await mirror.close('completed')
+
+  // The session was announced and entered before the append failed, so close()
+  // still finds session, data, and detach to release.
+  assert.equal(m.state.announced, true)
+  assert.equal(m.state.detached, true)
+  assert.equal(m.state.closed, true)
+  assert.equal(m.warns.length, 2)
+  assert.match(m.warns[0] ?? '', /transcript mirror unavailable, continuing without it: the session rejected an append/)
+  assert.match(m.warns[1] ?? '', /transcript mirror append turn\/end failed: the session rejected an append/)
 })

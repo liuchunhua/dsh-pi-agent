@@ -134,13 +134,14 @@ export interface AppendedEvent {
  * A recording `Session` plus the `sessions` / `sessionData` services the
  * transcript mirror uses. `services` doubles as a `Context` once cast.
  */
-export function mirrorServices(options: { createFails?: boolean } = {}) {
+export function mirrorServices(options: { createFails?: boolean; announceFails?: boolean; appendFails?: boolean; prepareFails?: boolean; enterFails?: boolean } = {}) {
   const appended: AppendedEvent[] = []
   const created: string[] = []
   const warns: string[] = []
   const state = { announced: false, detached: false, flushed: false, closed: false }
   const session = {
     append: (type: string, payload: unknown, appendOptions?: unknown): AppendedEvent => {
+      if (options.appendFails === true) throw new Error('the session rejected an append')
       const event = { type, payload, seq: appended.length + 1, options: appendOptions }
       appended.push(event)
       return event
@@ -159,9 +160,18 @@ export function mirrorServices(options: { createFails?: boolean } = {}) {
       },
     },
     sessions: {
-      prepare: () => session,
-      enter: () => () => { state.detached = true },
-      announce: () => { state.announced = true },
+      prepare: () => {
+        if (options.prepareFails === true) throw new Error('the session service could not prepare the session')
+        return session
+      },
+      enter: () => {
+        if (options.enterFails === true) throw new Error('the session service could not enter the session')
+        return () => { state.detached = true }
+      },
+      announce: () => {
+        if (options.announceFails === true) throw new Error('the session service rejected the announcement')
+        state.announced = true
+      },
       flush: async () => { state.flushed = true },
     },
   }

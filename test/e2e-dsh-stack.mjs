@@ -11,7 +11,7 @@
 //   PI_E2E_DSH_ROOT=/path/to/deepseek-harness node test/e2e-dsh-stack.mjs
 //
 // No model is called: the fake pi answers, in the container the fake runtime
-// "starts". Written against dsh-v0.3.0-rc.4; the paths below are where that
+// "starts". Written against dsh-v0.4.0-alpha.1; the paths below are where that
 // release keeps its libraries.
 import { execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -36,7 +36,7 @@ writeFileSync(logFile, '')
 /** One library of the checkout, or why there is none to load. */
 const load = (path) => {
   const file = resolve(root, path)
-  if (!existsSync(file)) throw new Error(`${file} is not built: build the checkout first (this script was written against dsh-v0.3.0-rc.4)`)
+  if (!existsSync(file)) throw new Error(`${file} is not built: build the checkout first (this script was written against dsh-v0.4.0-alpha.1)`)
   return import(pathToFileURL(file).href)
 }
 const lib = (path) => load(join(path, 'lib', 'index.js'))

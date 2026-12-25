@@ -30,6 +30,7 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import { SessionId, type Session, type SessionSeq, type TurnEndReason } from '@deepseek-ai/dsh-session'
 import type { SessionData } from '@deepseek-ai/dsh-session-data'
+import { SUBAGENT_DESCRIPTOR_VERSION } from '@deepseek-ai/dsh-subagent'
 
 /** Open options for a mirrored run. */
 export interface MirrorOptions {
@@ -41,6 +42,11 @@ export interface MirrorOptions {
   delegationDepth: number
   /** Short creation label stored in the descriptor (catalogs show it). */
   label: string
+  /**
+   * Provider name stored in the descriptor: the name the provider was
+   * configured under, not a hardcoded 'pi'. The subagent passes its own name.
+   */
+  providerName?: string
 }
 
 /** The Pi RPC event fields the mirror understands. */
@@ -208,25 +214,34 @@ export class PiTranscriptMirror {
   }
 
   private async openInternal(): Promise<void> {
+    // The session, its store data, and the detach `enter` hands back are kept
+    // local until the session is announced: any failure before that point —
+    // a prepare, an enter, or the announce itself — undoes the enter (when one
+    // happened) and closes the store data exactly once here.
+    let data: SessionData | undefined
+    let session: Session | undefined
+    let detach: (() => void) | undefined
     try {
-      const data = await this.ctx.sessionData.create(this.id, {
+      data = await this.ctx.sessionData.create(this.id, {
         cwd: this.options.cwd,
         parentSession: this.options.parentSession,
         isSeeded: false,
         origin: 'subagent',
         delegationDepth: this.options.delegationDepth,
       })
-      const session = this.ctx.sessions.prepare(data, { mode: 'create' })
-      const detach = this.ctx.sessions.enter(session)
+      session = this.ctx.sessions.prepare(data, { mode: 'create' })
+      detach = this.ctx.sessions.enter(session)
       this.ctx.sessions.announce(session)
+      // Only once the session is announced does the mirror own it: a failure
+      // from here on still finds session, data, and detach for close() to release.
       this.session = session
       this.data = data
       this.detach = detach
       this.publishRunning(true)
       session.append('subagent/descriptor', {
-        version: 3,
+        version: SUBAGENT_DESCRIPTOR_VERSION,
         mode: 'one-shot',
-        provider: 'pi',
+        provider: this.options.providerName ?? 'pi',
         label: this.options.label,
       })
       session.append('turn/start', { turn: this.turn })
@@ -238,13 +253,37 @@ export class PiTranscriptMirror {
       )
       const buffered = this.buffered.splice(0)
       for (const event of buffered) this.handleEvent(event)
-    } catch (error: unknown) {
-      this.failed = true
-      this.buffered.length = 0
-      this.ctx.logger.warn(
-        `subagent-pi: transcript mirror unavailable, continuing without it: ${error instanceof Error ? error.message : String(error)}`,
-      )
+    } catch (error) {
+      // The create succeeded but the session never made it to announced (or
+      // was never even entered): nothing owns it yet, so undo the enter when
+      // one happened and close the store data once, here.
+      if (this.session === undefined) {
+        if (detach !== undefined) {
+          try {
+            detach()
+          } catch (rollbackError) {
+            this.warn('detach', rollbackError)
+          }
+        }
+        if (data !== undefined) {
+          try {
+            await data.close()
+          } catch (rollbackError) {
+            this.warn('close data', rollbackError)
+          }
+        }
+      }
+      this.failMirror(error)
     }
+  }
+
+  /** Give up on the mirror without breaking the run: nothing further is appended. */
+  private failMirror(error: unknown): void {
+    this.failed = true
+    this.buffered.length = 0
+    this.ctx.logger.warn(
+      `subagent-pi: transcript mirror unavailable, continuing without it: ${error instanceof Error ? error.message : String(error)}`,
+    )
   }
 
   /**

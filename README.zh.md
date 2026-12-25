@@ -18,7 +18,7 @@ dsh-pi-agent  (本插件：provider + rpc 客户端 + 转录镜像)
 pi --mode rpc   (Pi agent loop，一次性：在独立进程里，或在独占的容器里)
 ```
 
-每次委派都在父会话的工作目录里启动一个全新的无头子进程：纯 Pi 系统提示词、它自己的工具（`read`/`bash`/`edit`/`write`）、它自己发现的 `AGENTS.md`。父会话的对话、人格和工具面一概不跨进程边界——`inheritsParentContext: false`，零提示词碰撞。DSH 主循环不受影响：本插件从不调用 `ctx.agents.setFactory`。
+每次委派都在委派调用的工作目录里启动一个全新的无头子进程（DSH 为该调用解析出的 cwd，不一定是父会话的初始目录）：纯 Pi 系统提示词、它自己的工具（`read`/`bash`/`edit`/`write`）、它自己发现的 `AGENTS.md`。父会话的对话、人格和工具面一概不跨进程边界——`inheritsParentContext: false`，零提示词碰撞。DSH 主循环不受影响：本插件从不调用 `ctx.agents.setFactory`。
 
 ## 为什么
 
@@ -30,7 +30,7 @@ Pi 是一个极简 harness：约 300 token 的系统提示词、四个工具、�
 - **模型参数按 Pi 实际生效的样子上报**——Pi 会把思考级别截到所选模型支持的范围内（定义里没有 `reasoning` 的模型只有 `off`），却照样应答 `success`。provider 会把级别读回来，于是没被 Pi 采纳的级别在宿主日志里是一条警告，而不是无声无息的 `off`。
 - **模型按次挑选的配置档**——配置了 `profiles` 时的 `capabilities.agentPreset`：配置档是部署方写下的一组有名字的模型与容器设置，委派用 `agent_preset` 点名其一——这是 DSH 委派工具放行给 provider 的唯一参数。模型在镜像、挂载、网络、模型和思考级别之间挑，别的什么都改不了。
 - **容器模式**——配置了 `container` 时，provider 启动容器运行时来代替 `piPath`：一次运行一个容器，用所指的镜像，工作目录挂载在它自己的路径上。不用包装脚本，不用 compose 文件——镜像就是全部配置。
-- **结构化输出**——`capabilities.outputSchema`：调用方提供 `outputSchema` 时，"只回答一个 JSON 值"的指令（连同 schema）随任务一起下发，子进程最终的 JSON 回复会在本地按 seam 强制支持的 schema 子集校验（`type`、`properties`/`required`/`additionalProperties`、`items`、`enum`/`const`、恰好命中一个分支的 `oneOf`）。回复合法则得到 `SubagentResult.structured`；不合法则以 `stopReason: 'error'` 结束，违规项写在 `diagnostic` 里。
+- **优雅取消**——`dispose()` 与委派调用的 abort 信号都先经 Pi 的 `abort` 命令停止运行（prompt 尚未发出的取消不会启动任何子进程）；teardown 再对子进程整组升级 SIGTERM → SIGKILL，卡死的子进程或 pi 外面的 wrapper 脚本都无法存活。
 - **优雅中止**——`abort` 停止运行而不杀进程；provider 返回子进程此时已产出的 assistant 文本，`stopReason: 'aborted'`。在 prompt 发出之前就被取消的运行不会启动子进程。
 - **上报 Pi 侧失败**——Pi 结束一次失败的轮次和结束一次成功的轮次完全一样，失败只体现在最后一条 assistant 消息上。Pi 侧失败的运行（重试耗尽）以 `stopReason: 'error'` 结束，Pi 的错误文本写在 `diagnostic` 里，而不会把早先的文本当成结果交出去。Pi 自动重试或继续（自动压缩）的运行会等到它真正结束。
 - **暴露启动失败**——`pi` 启动不了（`piPath` 不对、包装脚本拉不起来）时，运行立即以 spawn 错误失败；子进程的 stderr 和退出信息进入宿主日志。
@@ -78,7 +78,7 @@ npm install dsh-pi-agent
 | --- | --- | --- | --- |
 | `providerName` | `string` | `'pi'` | 在 `ctx.subagents` 上注册的 provider 名（每个挂载实例唯一） |
 | `piPath` | `string` | `'pi'` | Pi 可执行文件；从 `PATH` 解析（也可以是包装脚本）。配置了 `container` 时不读 |
-| `cwd` | `string` | 父会话的 cwd | 子进程工作目录的覆盖值 |
+| `cwd` | `string` | — | 子进程工作目录的覆盖值；省略时，子进程起始于委派调用的工作目录——DSH 为该调用解析出的 cwd，而非父会话的初始目录 |
 | `model` | `string` | — | 每次运行的模型路由（`provider/model`）；配置档的模型，或调用自己指定的模型，优先 |
 | `thinkingLevel` | `string` | — | 每次运行的 Pi 思考级别（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`）；配置档的级别，或调用指定的 reasoning effort，优先。省略则用 pi 自己的默认值 |
 | `args` | `string[]` | — | 追加给每次 pi 调用的额外 CLI 参数（例如 `--append-system-prompt <file>` 会给每个子进程注入一段系统提示词） |
@@ -88,7 +88,7 @@ npm install dsh-pi-agent
 | `container` | `object` | — | 让插件启动容器来跑 pi：[在容器里运行 pi](#在容器里运行-pi) |
 | `profiles` | `object` | — | 有名字的模型与容器设置，模型按次用 `agent_preset` 挑选：[配置档](#配置档模型按次挑选的设置) |
 
-要把模型字段直接暴露在工具上，给 `tool-subagent` 设 `modelSelection: true`（需要 provider 声明 `agentOptions` 能力，本 provider 已声明）。这些字段指的是 DSH 认识的路由——要按宿主的模型选择设置、或父代理自己的路由来核对——所以只有 pi 认识的 provider 没法这样选：模型参数请放在[配置档](#配置档模型按次挑选的设置)上。`outputSchema` 是 seam 层的能力：想要结构化结果的工具或 workflow，把它传给 `ctx.subagents.startActivation(...)` 即可。
+要把模型字段直接暴露在工具上，给 `tool-subagent` 设 `modelSelection: true`（需要 provider 声明 `agentOptions` 能力，本 provider 已声明）。这些字段指的是 DSH 认识的路由——要按宿主的模型选择设置、或父代理自己的路由来核对——所以只有 pi 认识的 provider 没法这样选：模型参数请放在[配置档](#配置档模型按次挑选的设置)上。
 
 ### 包装脚本与容器
 
@@ -230,11 +230,12 @@ pi 跑哪个模型、想多深，由三处决定——最左边设了的说了�
 - 模型是 pi 的路由（`provider/model`），在 prompt 之前以 `set_model` 下发。pi 不认识的路由在宿主日志里上报，并保留 pi 的默认模型。
 - 思考级别是 pi 的那几个——`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`——紧随模型之后以 `set_thinking_level` 下发。调用给的 `reasoningEffort` 是这些名字之一时算数（DSH 的 `none` 就是 pi 的 `off`）；别的 id 会上报，并顺延使用下一顺位的级别。
 - "调用"携带的是配在工具自身上的 `agentOptions`——因此压过所有配置档。开了 `modelSelection: true` 时，模型自己填的 `provider`/`model`/`reasoning_effort` 也算调用的，宿主设置里的默认子模型路由同样算，而那是 DSH 的路由，pi 多半不认识；把 `modelSelection` 关着，调用就只有工具的 `agentOptions`，别无其他。
+- **没有输出上限**——Pi RPC 1.11.0 无法限制子进程的输出，所以 `agentOptions` 只接受 `provider`、`model` 和 `reasoningEffort`：调用若还设了 `maxTokens`，会立刻以点名该参数的方式报错失败，而不是把上限悄悄丢掉。
 - Pi 会把级别截到所选模型支持的范围内——定义里没有 `reasoning` 的模型只有 `off`；`xhigh` 和 `max` 需要显式映射——却照样应答 `success`。provider 在设置之后把级别读回来，并告警：`thinking level "high" was asked for, but pi set "off" for tianyi/Xing4.1-Preview …`。模型确实支持推理的话，该改的是它的定义（pi 的 `models.json` 里写 `"reasoning": true`）。
 
 ### 在 DSH UI 里打开 pi 转录
 
-DSH 原生 web UI（到 `dsh-v0.3.0-rc.4` 为止）把 subagent 目录里的每个外部运行都列成不可点击的静态行，无法打开，而且从头到尾显示为未运行。[`release-dsh-v0.3.0-rc.1.patch`](release-dsh-v0.3.0-rc.1.patch) 改掉了这一点，另外还带着本包依赖的两处 DSH 改动：
+DSH 原生 web UI（到 `dsh-v0.4.0-alpha.1` 为止）把 subagent 目录里的每个外部运行都列成不可点击的静态行，无法打开，而且从头到尾显示为未运行。[`release-dsh-v0.3.0-rc.1.patch`](release-dsh-v0.3.0-rc.1.patch) 改掉了这一点，另外还带着本包依赖的两处 DSH 改动：
 
 - provider 写入了真实子会话的外部运行——`mirrorSession` 对每次 pi 运行都会这样做——会像进程内子代理一样被列出和打开：运行中/已完成状态、耗时、token 总量，以及在目录和活动流里的点击跳转；
 - 子会话的侧栏聊天多了一条父子面包屑，可以链回父会话。
@@ -245,7 +246,7 @@ DSH 原生 web UI（到 `dsh-v0.3.0-rc.4` 为止）把 subagent 目录里的每�
 - `api-session-controller`（宿主）：`sessionController.setExternalRunning(sessionId, running)`。会话只有在真实 Agent 运行时才算运行，而 pi 的镜像会话没有 Agent——provider 通过它声明运行的进行状态，面板的运行状态随之变化。
 - `subagent` 和 `tool-subagent`（宿主）：委派工具新增可选的 `description` 配置键，provider 也可以暴露可选的 `description`；二者都放在工具描述的最前面，让模型能区分措辞相同的工具。配置值优先于 provider 的，留空则回落到 provider 的。
 
-没有这个补丁时，镜像仍然会把转录写进会话存储，缺的只是 subagent 面板里的点击入口。
+没有这个补丁时，镜像仍然会把转录写进会话存储——但目录里的点击入口、镜像运行的实时状态、以及工具描述的增强都不可用，配了 `description` 的工具可能退回通用描述。
 
 把补丁打到 DSH 源码检出上，然后照常从该检出重新构建 `ui-subagent`、`api-session-controller`、`subagent` 和 `tool-subagent`：
 
@@ -253,15 +254,15 @@ DSH 原生 web UI（到 `dsh-v0.3.0-rc.4` 为止）把 subagent 目录里的每�
 git -C <deepseek-harness> apply <path-to-dsh-pi-agent>/release-dsh-v0.3.0-rc.1.patch
 ```
 
-补丁就是 `dsh-v0.3.0-rc.4` 检出的 diff；改动 DSH 之后用 `git -C <deepseek-harness> diff HEAD > release-dsh-v0.3.0-rc.1.patch` 重新生成。
+补丁文件保留了历史文件名；它只包含本插件依赖的 DSH 改动——该补丁文件包含的十二个文件——并且已与打了本地补丁的 `dsh-v0.4.0-alpha.1` 检出反向校验匹配。请打到该 release 的干净检出上，而不是已带其他本地改动的检出。改动 DSH 之后用 `git -C <deepseek-harness> diff HEAD > release-dsh-v0.3.0-rc.1.patch` 重新生成。
 
 ## 环境要求
 
-- Node.js 以你所用的 DSH 版本的要求为准（`@deepseek-ai/dsh` 0.3.0-rc 声明的是 `^24.22.3 || >=26.13.1`）
+- Node.js 以你所用的 DSH 版本的要求为准（`@deepseek-ai/dsh` 0.4.0-alpha.1 声明的是 `^24.22.3 || >=26.13.1`）
 - [`pi`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent)（`npm i -g @earendil-works/pi-coding-agent`）在 `PATH` 上（或传入 `piPath`）——容器模式下不需要，镜像自带。建议用 0.87 及以上：更早的版本没有 `agent_settled` 事件，每次运行会在结束两秒后才结算。
 - 容器模式：DSH 运行时的 `PATH` 上有 `podman` 或 `docker`（或用 `container.runtime` 指名），且镜像已存在本地。
 - [DSH](https://www.npmjs.com/package/@deepseek-ai/dsh)（`npm i -g @deepseek-ai/dsh`），profile 需暴露 `sessions` 与 `subagents` 服务（标准 subagent 装配）
-- peer 依赖：`@deepseek-ai/cordis`、`@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-session`、`@deepseek-ai/dsh-subagent`
+- peer 依赖：`@deepseek-ai/cordis`、`@deepseek-ai/schemastery`、`@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-session`、`@deepseek-ai/dsh-subagent`
 
 相关：[pi 生态](https://github.com/earendil-works/pi)里还有 [pi-gui](https://github.com/minghinmatthewlam/pi-gui)、[pi-hosts](https://github.com/hunvreus/pi-hosts)、[pi-zentui](https://www.npmjs.com/package/pi-zentui)；DSH 已原生把 [Claude Code](https://www.npmjs.com/package/@deepseek-ai/dsh-subagent-claude-code) 和 [Codex](https://www.npmjs.com/package/@deepseek-ai/dsh-subagent-codex) 桥接为子代理引擎——dsh-pi-agent 用同样的方式加上了 **pi**。
 
